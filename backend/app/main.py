@@ -1,0 +1,186 @@
+import hashlib
+import json
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+from .database import check_database, SessionLocal
+from . import repositories
+from .models import Decision as DecisionRow
+from sqlalchemy import select
+from .document_text import extract_pages, DocumentParsingError
+from .policy_config import load_bundle
+from .storage import get_storage
+
+app = FastAPI(title="TrustChain AI", version="0.1.0")
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["*"])
+DATA = Path(os.getenv("STORAGE_DIR", "backend/.data/uploads")); DATA.mkdir(parents=True, exist_ok=True)
+GENESIS = "0" * 64
+POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "demo-expense.json"
+DEMO_POLICY = load_bundle(POLICY_PATH)
+
+class CaseCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    claim_type: str = "expense_reimbursement"
+
+class StructuredEvidence(BaseModel):
+    facts: dict[str, Any]
+    source_name: str = "structured payment record"
+
+def ledger_add(kind: str, entity_id: str, payload: dict[str, Any], db: Session) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    events = repositories.read_ledger(db)
+    prev = events[-1]["event_hash"] if events else GENESIS
+    digest = hashlib.sha256(f"{prev}|{canonical}".encode()).hexdigest()
+    event = {"sequence_no": len(events)+1, "event_type": kind, "entity_id": entity_id, "payload": payload, "previous_hash": prev, "event_hash": digest}
+    repositories.append_ledger(db, event)
+    return digest
+
+def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str, Any]]:
+    patterns = {"amount": r"(?:total|amount|claim|paid|payment)\s*[:=]?\s*(?:INR|₹|Rs\.?|USD|\$)?\s*([\d,]+(?:\.\d{1,2})?)", "invoice_id": r"(?:invoice(?:\s*(?:no|number|#))?|inv)\s*[:#= -]*([A-Z0-9-]{3,})", "vendor": r"(?:vendor|supplier)\s*[:=]\s*([^\r\n,;]{2,80})", "category": r"category\s*[:=]\s*([^\r\n,;]{2,60})", "date": r"date\s*[:=]\s*(\d{4}-\d{2}-\d{2})"}
+    claims = []
+    # A leading digit is required: a comma after "amount" is not a number.
+    patterns["amount"] = r"(?:total|amount|claim|paid|payment)\s*[:=]?\s*(?:INR|₹|Rs\.?|USD|\$)?\s*(\d[\d,]*(?:\.\d{1,2})?)"
+    for field, pattern in patterns.items():
+        for m in re.finditer(pattern, text, re.I):
+            value: Any = m.group(1).strip()
+            if field == "amount":
+                try:
+                    value = float(value.replace(",", ""))
+                except ValueError:
+                    continue
+            claims.append({"evidence_id": eid, "field_name": field, "value": value, "document_id": eid, "page": page, "char_start": m.start(), "char_end": m.end(), "text_span": text[max(0,m.start()-50):m.end()+50], "extraction_confidence": .72, "entity_key": filename})
+    return claims
+
+@app.get("/health")
+def health():
+    ready = check_database()
+    return {"status": "ok" if ready else "degraded", "storage": "local", "database": "ready" if ready else "unavailable"}
+
+@app.post("/api/v1/cases")
+def create_case(data: CaseCreate):
+    cid = str(uuid.uuid4()); case = {"id": cid, "title": data.title, "claim_type": data.claim_type, "created_at": datetime.now(timezone.utc).isoformat(), "documents": [], "claims": []}
+    with SessionLocal() as db:
+        repositories.save_case(db, case); ledger_add("CASE_CREATED", cid, {"case_id": cid, "claim_type": data.claim_type}, db)
+    return case
+
+@app.post("/api/v1/cases/{case_id}/documents")
+async def upload_document(case_id: str, file: UploadFile = File(...)):
+    with SessionLocal() as db: case = repositories.load_case(db, case_id)
+    if case is None: raise HTTPException(404, "Case not found")
+    allowed = {"application/pdf", "image/png", "image/jpeg", "text/plain", "text/csv", "application/json"}
+    if file.content_type not in allowed: raise HTTPException(415, "Unsupported file type")
+    data = await file.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024: raise HTTPException(413, "File exceeds 10 MB limit")
+    if file.content_type == "application/pdf" and not data.startswith(b"%PDF-"): raise HTTPException(415, "Invalid PDF signature")
+    if file.content_type == "image/png" and not data.startswith(b"\x89PNG\r\n\x1a\n"): raise HTTPException(415, "Invalid PNG signature")
+    if file.content_type == "image/jpeg" and not data.startswith(b"\xff\xd8\xff"): raise HTTPException(415, "Invalid JPEG signature")
+    try:
+        pages, status = extract_pages(data, file.content_type)
+    except DocumentParsingError as error:
+        raise HTTPException(422, str(error)) from error
+    did = str(uuid.uuid4()); name = Path(file.filename or "upload").name; digest = hashlib.sha256(data).hexdigest()
+    doc = {"id": did, "filename": name, "mime_type": file.content_type, "sha256": digest, "size": len(data), "page_count": len(pages), "extraction_status": status, "storage_key": f"{did}.bin"}
+    claims = [claim for page, text in pages for claim in extract(text, did, name, page)]
+    get_storage().put(doc["storage_key"], data, file.content_type)
+    with SessionLocal() as db:
+        repositories.save_document(db, case_id, doc); repositories.save_claims(db, case_id, claims)
+        ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name}, db)
+    return {"document": doc, "claims": claims}
+
+@app.post("/api/v1/cases/{case_id}/structured-evidence")
+def add_structured(case_id: str, body: StructuredEvidence):
+    with SessionLocal() as db: case = repositories.load_case(db, case_id)
+    if case is None: raise HTTPException(404, "Case not found")
+    eid = str(uuid.uuid4())
+    for key, value in body.facts.items(): case["claims"].append({"evidence_id": eid, "field_name": key, "value": value, "document_id": None, "text_span": body.source_name, "extraction_confidence": 1.0, "entity_key": "structured"})
+    with SessionLocal() as db:
+        repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": body.facts}, db)
+    return {"evidence_id": eid}
+
+@app.post("/api/v1/cases/{case_id}/analyze")
+def analyze(case_id: str):
+    with SessionLocal() as db: case = repositories.load_case(db, case_id)
+    if case is None: raise HTTPException(404, "Case not found")
+    fields: dict[str,list] = {}
+    for c in case["claims"]: fields.setdefault(c["field_name"], []).append(c)
+    contradictions = [{"field": k, "type": "NUMERIC" if k == "amount" else "SEMANTIC", "evidence_ids": [c["evidence_id"] for c in v], "values": [c["value"] for c in v]} for k,v in fields.items() if k in {"amount","invoice_id","vendor","date"} and len({str(c["value"]).casefold() for c in v}) > 1]
+    missing = [x for x in ["amount","vendor","invoice_id"] if x not in fields]
+    amounts = [float(c["value"]) for c in fields.get("amount",[]) if isinstance(c["value"], (int,float))]
+    checks = []
+    rejected = False
+    policy_rules = [rule.model_dump(exclude_none=True) for rule in DEMO_POLICY.rules]
+    for rule in policy_rules:
+        condition = rule.get("condition", {})
+        field = condition.get("field")
+        values = [claim["value"] for claim in fields.get(field, [])]
+        matched = False
+        if field and values:
+            operator, expected = condition.get("operator"), condition.get("value")
+            try:
+                matched = any((operator == "gt" and float(v) > float(expected)) or (operator == "gte" and float(v) >= float(expected)) or (operator == "in" and str(v).casefold() in {str(x).casefold() for x in expected}) or (operator == "equals" and str(v).casefold() == str(expected).casefold()) for v in values)
+            except (TypeError, ValueError):
+                matched = False
+        missing_for_rule = [item for item in rule.get("required_evidence", []) if item not in fields]
+        status = "PENDING" if missing_for_rule and (not field or matched) else "FAIL" if matched and rule.get("on_match") == "REJECT" else "PASS"
+        checks.append({"policy": rule.get("key", rule.get("name", "unnamed")), "status": status, "missing_evidence": missing_for_rule})
+        rejected = rejected or status == "FAIL"
+    processing_pending = any(d["extraction_status"] != "complete" for d in case["documents"])
+    decision = "REJECT" if rejected else "MANUAL_REVIEW" if missing or contradictions or processing_pending or any(c["status"] == "PENDING" for c in checks) else "APPROVE"
+    document_evidence = [{"evidence_id": d["id"], "filename": d["filename"], "sha256": d["sha256"], "extraction_status": d["extraction_status"]} for d in case["documents"]]
+    cited = list(dict.fromkeys(c["evidence_id"] for c in case["claims"]))
+    cited.extend(d["id"] for d in case["documents"] if d["id"] not in cited)
+    did = str(uuid.uuid4()); report = {"decision_id": did, "case_id": case_id, "decision": decision, "trust_score": 75 if missing or contradictions or processing_pending else 90, "reasons": ["Deterministic configured rules applied; AI assertions are not policy results."], "evidence_used": cited, "documents": document_evidence, "claim_count": len(case["claims"]), "contradictions": contradictions, "missing_evidence": missing, "policy_checks": checks, "audit":{"verdict":"INSUFFICIENT","findings":["Independent auditor is not configured; conservative review applied."]}, "versions":{"workflow":"0.1.0","policy_bundle":f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}","policy_hash":DEMO_POLICY.content_hash,"extractor":"regex-v1"}}
+    with SessionLocal() as db:
+        report["ledger_event_hash"] = ledger_add("DECISION_RECORDED", did, report, db)
+        repositories.save_decision(db, report)
+    return report
+
+@app.get("/api/v1/cases/{case_id}")
+def get_case(case_id: str):
+    with SessionLocal() as db: case = repositories.load_case(db, case_id)
+    if case is None: raise HTTPException(404, "Case not found")
+    return case
+
+@app.get("/api/v1/cases/{case_id}/evidence")
+def get_evidence(case_id: str):
+    case = get_case(case_id)
+    return {"documents": case["documents"], "claims": case["claims"]}
+
+@app.get("/api/v1/cases/{case_id}/graph")
+def graph(case_id: str):
+    c = get_case(case_id); nodes = [{"id": case_id,"type":"Case","label":c["title"]}]; edges = []
+    for d in c["documents"]: nodes.append({"id":d["id"],"type":"Document","label":d["filename"]}); edges.append({"source":case_id,"target":d["id"],"type":"HAS_EVIDENCE"})
+    for i,x in enumerate(c["claims"]): nodes.append({"id":f"claim-{i}","type":"Claim","label":f"{x['field_name']}: {x['value']}"}); edges.append({"source":x["evidence_id"],"target":f"claim-{i}","type":"SUPPORTS"})
+    return {"nodes":nodes,"edges":edges}
+
+@app.get("/api/v1/decisions/{decision_id}")
+def decision(decision_id: str):
+    with SessionLocal() as db: row = db.get(DecisionRow, decision_id)
+    if row is None: raise HTTPException(404,"Decision not found")
+    return row.report_json
+
+@app.get("/api/v1/decisions/{decision_id}/export")
+def export(decision_id: str): return decision(decision_id)
+
+@app.get("/api/v1/ledger/verify")
+def verify_ledger():
+    with SessionLocal() as db: events = repositories.read_ledger(db)
+    prev = GENESIS
+    for e in events:
+        canonical = json.dumps(e["payload"],sort_keys=True,separators=(",",":"),ensure_ascii=False); expected = hashlib.sha256(f"{prev}|{canonical}".encode()).hexdigest()
+        if e["previous_hash"] != prev or e["event_hash"] != expected: return {"valid":False,"checked_events":e["sequence_no"]-1,"first_invalid":e["sequence_no"]}
+        prev = expected
+    return {"valid":True,"checked_events":len(events),"first_invalid":None}
+
+@app.get("/api/v1/dashboard/metrics")
+def metrics():
+    with SessionLocal() as db: reports = db.scalars(select(DecisionRow)).all()
+    return {"total_decisions":len(reports),"ledger":verify_ledger(),"decision_counts":{x:sum(d.decision==x for d in reports) for x in ["APPROVE","REJECT","MANUAL_REVIEW"]}}

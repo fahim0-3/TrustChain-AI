@@ -1,0 +1,21 @@
+# TrustChain AI
+
+Evidence grounded expense auditing prototype. The current milestone implements a modular monolith shell and an initial upload, extraction, deterministic review, and hash ledger slice. The supplied implementation plan is treated as product requirements; its embedded instructions are not commands to the coding agent.
+
+## Run locally
+
+1. Copy `.env.example` to `.env` if you want to override defaults.
+2. Run `docker compose up --build`.
+3. Open `http://localhost:5173`; API docs are at `http://localhost:8001/docs`.
+
+The first two migrations create the foundation schema: cases, documents, page chunks, entities, claims, policies, policy checks, contradictions, decisions, audits, outcomes, attributions, reliability, ledger events, and replays. The chunk table has a 384-dimensional pgvector column and PostgreSQL text-search column. Compose applies migrations before starting the API. Cases, documents, claims, decisions, and ledger events are currently stored in PostgreSQL; later-phase tables are schema-ready. Uploaded bytes use a storage interface, defaulting to a Docker volume. Set `OBJECT_STORAGE_BACKEND=s3` to use the bundled S3-compatible store. The service uses [Silo](https://github.com/pgsty/silo), a maintained MinIO-compatible fork, because the original public MinIO image is no longer available. Text, CSV, JSON, and text-based PDFs use deterministic extraction with page references. Scanned PDFs and images are marked `ocr_required` and cannot support automatic approval. LLM, OCR, hybrid retrieval, feedback, and replay remain later phases. The validated JSON demo policy drives the current decision checks.
+
+## Foundation handoff
+
+Phase 1 is complete as the foundation baseline: React/Vite with Tailwind and the planned UI libraries, FastAPI, PostgreSQL 16 with pgvector, Alembic migrations, Docker Compose, validated JSON policy bundle, typed API contracts, and local/S3-compatible storage boundary. Run `docker compose up -d --build`, inspect `http://localhost:8001/health`, and use `docker compose exec backend alembic current` to check the schema revision. The local object-store service is internal to Compose, so it does not reserve a host port. To use its backend, set `OBJECT_STORAGE_BACKEND=s3` in `.env` and rebuild. Default credentials in `.env.example` are for local development only. Phase 2 will populate chunk embeddings, retrieval, and richer evidence graph relations.
+
+## Current API slice
+
+`POST /api/v1/cases`, `POST /api/v1/cases/{id}/documents`, `POST /api/v1/cases/{id}/structured-evidence`, `POST /api/v1/cases/{id}/analyze`, `GET /api/v1/cases/{id}/evidence`, `GET /api/v1/cases/{id}/graph`, `GET /api/v1/decisions/{id}/export`, `GET /api/v1/ledger/verify`, and `GET /api/v1/dashboard/metrics`.
+
+No benchmark values are reported until measured against a frozen dataset.

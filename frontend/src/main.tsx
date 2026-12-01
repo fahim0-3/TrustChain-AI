@@ -1,0 +1,118 @@
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { ShieldCheck, FilePlus2, Activity, RefreshCw } from 'lucide-react';
+import './style.css';
+
+const API = 'http://localhost:8001/api/v1';
+type DocumentEvidence = { evidence_id: string; filename: string; extraction_status: string };
+type Report = {
+  decision_id: string;
+  decision: 'APPROVE' | 'REJECT' | 'MANUAL_REVIEW';
+  trust_score: number;
+  reasons: string[];
+  evidence_used: string[];
+  claim_count?: number;
+  documents?: DocumentEvidence[];
+  missing_evidence: string[];
+  contradictions: unknown[];
+};
+type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number} };
+
+function App() {
+  const [title, setTitle] = React.useState('');
+  const [caseId, setCaseId] = React.useState('');
+  const [file, setFile] = React.useState<File | null>(null);
+  const [report, setReport] = React.useState<Report | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [notice, setNotice] = React.useState('');
+  const [metrics, setMetrics] = React.useState<Metrics | null>(null);
+  const [healthy, setHealthy] = React.useState(false);
+
+  async function refreshStatus() {
+    try {
+      const [status, summary] = await Promise.all([
+        fetch('http://localhost:8001/health'), fetch(`${API}/dashboard/metrics`),
+      ]);
+      if (status.ok) setHealthy((await status.json()).status === 'ok');
+      if (summary.ok) setMetrics(await summary.json());
+    } catch { setHealthy(false); }
+  }
+  React.useEffect(() => { void refreshStatus(); }, []);
+
+  async function create() {
+    setBusy(true);
+    setNotice('');
+    try {
+      const created = await fetch(`${API}/cases`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title || 'Expense review' }),
+      });
+      if (!created.ok) throw new Error('Could not create case');
+      const currentCase = await created.json();
+      setCaseId(currentCase.id);
+      if (file) {
+        const form = new FormData();
+        form.append('file', file);
+        const uploaded = await fetch(`${API}/cases/${currentCase.id}/documents`, { method: 'POST', body: form });
+        if (!uploaded.ok) {
+          const error = await uploaded.json();
+          throw new Error(error.detail || 'Document upload failed');
+        }
+      }
+      const analyzed = await fetch(`${API}/cases/${currentCase.id}/analyze`, { method: 'POST' });
+      if (!analyzed.ok) throw new Error('Analysis failed');
+      setReport(await analyzed.json());
+      await refreshStatus();
+      setNotice('Analysis completed. Evidence remains linked to its source.');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not reach the API.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const pending = report?.documents?.filter(d => d.extraction_status !== 'complete').length ?? 0;
+  return <main>
+    <aside>
+      <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
+      <nav><a className="active"><Activity/> Overview</a><a><FilePlus2/> New decision</a><a><RefreshCw/> Audit ledger</a></nav>
+      <div className="sidefoot">Evidence first. Decisions you can inspect.</div>
+    </aside>
+    <section className="content">
+      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>Decision intelligence</h1><p>Review expense claims against their evidence and policy.</p></div><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span></header>
+      <div className="metrics">
+        <article><small>TOTAL DECISIONS</small><strong>{metrics?.total_decisions ?? '—'}</strong><span>Stored in this workspace</span></article>
+        <article><small>TRUST SCORE</small><strong>{report ? `${report.trust_score}%` : '—'}</strong><span>Heuristic, not probability</span></article>
+        <article><small>LEDGER INTEGRITY</small><strong className="green">{metrics ? (metrics.ledger.valid ? 'Verified' : 'Invalid') : 'Unavailable'}</strong><span>{metrics?.ledger.checked_events ?? 0} events checked</span></article>
+      </div>
+      <div className="grid">
+        <article className="panel">
+          <div className="panelhead"><div><small>START A REVIEW</small><h2>New decision</h2></div><FilePlus2/></div>
+          <label>Case name<input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. March travel reimbursement"/></label>
+          <label>Evidence document<input type="file" accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={e => setFile(e.target.files?.[0] || null)}/></label>
+          <p className="hint">Text, CSV, JSON, and text-based PDFs are extracted. Scanned PDFs and images need OCR and stay in review.</p>
+          <button disabled={busy} onClick={create}>{busy ? 'Analyzing…' : 'Create case & analyze'}</button>
+          {notice && <p className="notice">{notice}</p>}
+        </article>
+        <article className="panel result">
+          <div className="panelhead"><div><small>LATEST RESULT</small><h2>{report ? 'Decision report' : 'Awaiting a case'}</h2></div><ShieldCheck/></div>
+          {report ? <>
+            <div className={`decision ${report.decision}`}>{report.decision.replace('_', ' ')}</div>
+            <p>{report.reasons?.[0]}</p>
+            <dl>
+              <dt>Evidence sources</dt><dd>{report.evidence_used.length}</dd>
+              <dt>Parsed facts</dt><dd>{report.claim_count ?? 0}</dd>
+              <dt>Documents awaiting extraction</dt><dd>{pending}</dd>
+              <dt>Missing evidence</dt><dd>{report.missing_evidence.join(', ') || 'None detected'}</dd>
+              <dt>Contradictions</dt><dd>{report.contradictions.length}</dd>
+            </dl>
+            <a className="link" href={`${API}/decisions/${report.decision_id}/export`} target="_blank" rel="noreferrer">Export audit report ↗</a>
+          </> : <p className="muted">Create a case to see its evidence based recommendation, policy checks and audit status.</p>}
+        </article>
+      </div>
+      <footer>Prototype · rules are deterministic · uploaded documents are treated as evidence only {caseId && <span>· Case {caseId.slice(0, 8)}</span>}</footer>
+    </section>
+  </main>;
+}
+
+createRoot(document.getElementById('root')!).render(<App/>);
