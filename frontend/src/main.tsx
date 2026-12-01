@@ -6,6 +6,13 @@ import '@xyflow/react/dist/style.css';
 import './style.css';
 
 const API = 'http://localhost:8001/api/v1';
+const sessionKey = 'trustchain-session';
+function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
+  const headers = new Headers(init.headers);
+  const token = sessionStorage.getItem(sessionKey);
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  return fetch(input, {...init, headers});
+}
 type DocumentEvidence = { evidence_id: string; filename: string; extraction_status: string };
 type Report = {
   decision_id: string;
@@ -25,6 +32,9 @@ type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id:
 type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number} };
 
 function App() {
+  const [session, setSession] = React.useState(sessionStorage.getItem(sessionKey) || '');
+  const [password, setPassword] = React.useState('');
+  const [loginError, setLoginError] = React.useState('');
   const [title, setTitle] = React.useState('');
   const [caseId, setCaseId] = React.useState('');
   const [file, setFile] = React.useState<File | null>(null);
@@ -43,7 +53,7 @@ function App() {
   async function refreshStatus() {
     try {
       const [status, summary] = await Promise.all([
-        fetch('http://localhost:8001/health'), fetch(`${API}/dashboard/metrics`),
+        fetch('http://localhost:8001/health'), apiFetch(`${API}/dashboard/metrics`),
       ]);
       if (status.ok) setHealthy((await status.json()).status === 'ok');
       if (summary.ok) setMetrics(await summary.json());
@@ -51,11 +61,32 @@ function App() {
   }
   React.useEffect(() => { void refreshStatus(); }, []);
 
+  async function signIn(event: React.FormEvent) {
+    event.preventDefault();
+    setLoginError('');
+    try {
+      const response = await fetch(`${API}/auth/session`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password})});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Sign-in failed');
+      sessionStorage.setItem(sessionKey, data.access_token);
+      setSession(data.access_token);
+      setPassword('');
+      await refreshStatus();
+    } catch (error) { setLoginError(error instanceof Error ? error.message : 'Could not sign in.'); }
+  }
+
+  function signOut() {
+    sessionStorage.removeItem(sessionKey);
+    setSession('');
+    setReport(null);
+    setClaims([]);
+  }
+
   async function create() {
     setBusy(true);
     setNotice('');
     try {
-      const created = await fetch(`${API}/cases`, {
+      const created = await apiFetch(`${API}/cases`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: title || 'Expense review' }),
       });
@@ -65,20 +96,20 @@ function App() {
       if (file) {
         const form = new FormData();
         form.append('file', file);
-        const uploaded = await fetch(`${API}/cases/${currentCase.id}/documents`, { method: 'POST', body: form });
+        const uploaded = await apiFetch(`${API}/cases/${currentCase.id}/documents`, { method: 'POST', body: form });
         if (!uploaded.ok) {
           const error = await uploaded.json();
           throw new Error(error.detail || 'Document upload failed');
         }
       }
-      const analyzed = await fetch(`${API}/cases/${currentCase.id}/analyze`, { method: 'POST' });
+      const analyzed = await apiFetch(`${API}/cases/${currentCase.id}/analyze`, { method: 'POST' });
       if (!analyzed.ok) throw new Error('Analysis failed');
       const analyzedReport = await analyzed.json();
       setReport(analyzedReport);
       setVerifiedDecision(analyzedReport.decision);
-      const evidenceResponse = await fetch(`${API}/cases/${currentCase.id}/evidence`);
+      const evidenceResponse = await apiFetch(`${API}/cases/${currentCase.id}/evidence`);
       if (evidenceResponse.ok) setClaims((await evidenceResponse.json()).claims);
-      const graphResponse = await fetch(`${API}/cases/${currentCase.id}/graph`);
+      const graphResponse = await apiFetch(`${API}/cases/${currentCase.id}/graph`);
       if (graphResponse.ok) {
         const raw = await graphResponse.json();
         const types = new Map<string, number>();
@@ -103,7 +134,7 @@ function App() {
     if (!report) return;
     setBusy(true);
     try {
-      const response = await fetch(`${API}/decisions/${report.decision_id}/feedback`, {
+      const response = await apiFetch(`${API}/decisions/${report.decision_id}/feedback`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({verified_decision:verifiedDecision, verified_by:'Workspace reviewer', note:'Verified in the TrustChain review workspace.', evidence:report.evidence_used.slice(0,1)}),
       });
@@ -118,7 +149,7 @@ function App() {
     if (!report || !replayClaimId || !replayValue.trim()) return;
     setBusy(true);
     try {
-      const response = await fetch(`${API}/decisions/${report.decision_id}/replay`, {
+      const response = await apiFetch(`${API}/decisions/${report.decision_id}/replay`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({reason:'Reviewer counterfactual from the decision workspace.', overrides:[{claim_id:replayClaimId, normalized_value_json:{value:replayValue}}]}),
       });
@@ -130,6 +161,13 @@ function App() {
   }
 
   const pending = report?.documents?.filter(d => d.extraction_status !== 'complete').length ?? 0;
+  if (!session) return <main className="auth-shell"><form className="auth-card" onSubmit={signIn}>
+    <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
+    <h1>Workspace sign in</h1><p>Enter the local demo password to open this review workspace.</p>
+    <label>Demo password<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label>
+    <button type="submit">Sign in</button>{loginError && <p role="alert" className="login-error">{loginError}</p>}
+    <small>For local demo use only. Configure the password in the project environment.</small>
+  </form></main>;
   return <main>
     <aside>
       <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
@@ -137,7 +175,7 @@ function App() {
       <div className="sidefoot">Evidence first. Decisions you can inspect.</div>
     </aside>
     <section className="content">
-      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>Decision intelligence</h1><p>Review expense claims against their evidence and policy.</p></div><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span></header>
+      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>Decision intelligence</h1><p>Review expense claims against their evidence and policy.</p></div><div className="header-actions"><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span><button className="secondary-button" onClick={signOut}>Sign out</button></div></header>
       <div className="metrics">
         <article><small>TOTAL DECISIONS</small><strong>{metrics?.total_decisions ?? '—'}</strong><span>Stored in this workspace</span></article>
         <article><small>TRUST SCORE</small><strong>{report ? `${report.trust_score}%` : '—'}</strong><span>Heuristic, not probability</span></article>

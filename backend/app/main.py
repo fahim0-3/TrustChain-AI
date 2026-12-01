@@ -1,8 +1,11 @@
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import uuid
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,7 +34,62 @@ from starlette.concurrency import run_in_threadpool
 import networkx as nx
 
 app = FastAPI(title="TrustChain AI", version="0.1.0")
-app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["Authorization", "Content-Type"])
+DEMO_PASSWORD = os.getenv("APP_DEMO_PASSWORD", "local-demo-change-me")
+APP_SECRET = os.getenv("APP_SECRET", "local-only-change-this-secret-before-deployment")
+SESSION_TTL_SECONDS = 8 * 60 * 60
+RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "120"))
+_request_times: dict[str, list[float]] = {}
+
+
+def issue_session() -> str:
+    issued_at = str(int(time.time()))
+    signature = hmac.new(APP_SECRET.encode(), issued_at.encode(), hashlib.sha256).hexdigest()
+    return f"{issued_at}.{signature}"
+
+
+def valid_session(token: str) -> bool:
+    try:
+        issued_at, signature = token.split(".", 1)
+        issued = int(issued_at)
+    except (ValueError, TypeError):
+        return False
+    age = int(time.time()) - issued
+    if age < 0 or age > SESSION_TTL_SECONDS:
+        return False
+    expected = hmac.new(APP_SECRET.encode(), issued_at.encode(), hashlib.sha256).hexdigest()
+    return secrets.compare_digest(signature, expected)
+
+
+@app.middleware("http")
+async def security_middleware(request, call_next):
+    now = time.monotonic()
+    client = request.client.host if request.client else "unknown"
+    recent = [stamp for stamp in _request_times.get(client, []) if now - stamp < 60]
+    if request.url.path.startswith("/api/"):
+        if len(recent) >= RATE_LIMIT_REQUESTS:
+            from starlette.responses import JSONResponse
+            return JSONResponse({"detail": "Request limit exceeded; retry in a minute."}, status_code=429)
+        recent.append(now)
+        _request_times[client] = recent
+    is_public = request.url.path in {"/api/v1/auth/session"} or request.url.path in {"/health", "/docs", "/openapi.json", "/redoc"}
+    if request.url.path.startswith("/api/v1/") and not is_public:
+        authorization = request.headers.get("authorization", "")
+        token = authorization[7:] if authorization.lower().startswith("bearer ") else ""
+        if not valid_session(token):
+            from starlette.responses import JSONResponse
+            response = JSONResponse({"detail": "Sign in to access this workspace."}, status_code=401)
+        else:
+            response = await call_next(request)
+    else:
+        response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.path.startswith("/docs") or request.url.path == "/":
+        response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://localhost:8001"
+    return response
 DATA = Path(os.getenv("STORAGE_DIR", "backend/.data/uploads")); DATA.mkdir(parents=True, exist_ok=True)
 GENESIS = "0" * 64
 POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "demo-expense.json"
@@ -44,6 +102,10 @@ class CaseCreate(BaseModel):
 class StructuredEvidence(BaseModel):
     facts: dict[str, Any]
     source_name: str = "structured payment record"
+
+
+class DemoLogin(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
 
 def ledger_add(kind: str, entity_id: str, payload: dict[str, Any], db: Session) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -80,6 +142,13 @@ def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str,
 def health():
     ready = check_database()
     return {"status": "ok" if ready else "degraded", "storage": "local", "database": "ready" if ready else "unavailable"}
+
+
+@app.post("/api/v1/auth/session")
+def create_demo_session(body: DemoLogin):
+    if not secrets.compare_digest(body.password, DEMO_PASSWORD):
+        raise HTTPException(401, "Invalid workspace password")
+    return {"access_token": issue_session(), "token_type": "bearer", "expires_in": SESSION_TTL_SECONDS}
 
 @app.post("/api/v1/cases")
 def create_case(data: CaseCreate):

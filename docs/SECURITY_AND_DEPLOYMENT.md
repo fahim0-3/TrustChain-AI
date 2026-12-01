@@ -6,9 +6,9 @@ Run `docker compose up --build` from the repository root. The UI is at `http://l
 
 ## Deployment boundary
 
-This repository is a single-user hackathon prototype. Do not expose the mutation or related-case APIs to a public network. Before deployment, set strong credentials through environment secrets, configure a strict `CORS_ORIGINS` list, put the services behind HTTPS, restrict database and object-store network access, and back up both persistent volumes. Authentication, rate limiting, security headers, and multi-user case authorization are not implemented.
+This repository is a single-user hackathon prototype. The workspace now requires a demo password for API routes and issues an eight-hour signed bearer session; `/health` and the sign-in endpoint remain public. The in-memory rate limit defaults to 120 API requests per minute per client address. These controls are suitable for the local demonstration only: do not expose the APIs publicly. Before deployment, set strong `APP_DEMO_PASSWORD` and `APP_SECRET` values through environment secrets, configure a strict `CORS_ORIGINS` list, put the services behind HTTPS, restrict database and object-store network access, and back up both persistent volumes. Sessions and request limits are process-local, and multi-user case authorization is not implemented.
 
-Uploaded content is treated as untrusted evidence; it is never executed. Upload size and page limits and content signatures are checked. OCR and PDF parsing run in the API container, so production deployments should isolate those operations and apply CPU/memory limits. Avoid logging document contents or credentials. The decision and replay endpoints use deterministic policy logic and fail to review when critical audit/scoring paths fail.
+Uploaded content is treated as untrusted evidence; it is never executed. Upload size and page limits and content signatures are checked. The prompt-injection fixture demonstrates that instruction-like text is stored as document evidence, not application instructions. OCR and PDF parsing run in the API container, so production deployments should isolate those operations and apply CPU/memory limits. Avoid logging document contents or credentials. The decision and replay endpoints use deterministic policy logic and fail to review when critical audit/scoring paths fail.
 
 ## CI and evaluation
 
