@@ -22,6 +22,7 @@ from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
 from .decision_workflow import run_decision, WORKFLOW_VERSION
+from .contracts import FeedbackRequest
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -257,6 +258,46 @@ def export(decision_id: str): return decision(decision_id)
 def get_audit(decision_id: str):
     report = decision(decision_id)
     return report["audit"]
+
+@app.post("/api/v1/decisions/{decision_id}/feedback")
+def submit_feedback(decision_id: str, body: FeedbackRequest):
+    with SessionLocal() as db:
+        row = db.get(DecisionRow, decision_id)
+        if row is None:
+            raise HTTPException(404, "Decision not found")
+        if repositories.load_outcome(db, decision_id) is not None:
+            raise HTTPException(409, "A verified outcome has already been recorded for this decision")
+        known_evidence = set(row.report_json.get("evidence_used", []))
+        if any(evidence_id not in known_evidence for evidence_id in body.evidence):
+            raise HTTPException(422, "Feedback evidence must cite evidence used by the decision")
+        outcome_id = str(uuid.uuid4())
+        outcome = {
+            "id": outcome_id,
+            "decision_id": decision_id,
+            "verified_decision": body.verified_decision,
+            "verified_by": body.verified_by.strip(),
+            "verification_note": body.note.strip(),
+            "evidence": body.evidence,
+        }
+        repositories.save_outcome(db, outcome)
+        matches = body.verified_decision == row.decision
+        ledger_add("OUTCOME_VERIFIED", outcome_id, {
+            "decision_id": decision_id,
+            "verified_decision": body.verified_decision,
+            "matches_prediction": matches,
+            "evidence": body.evidence,
+        }, db)
+    return {"outcome_id": outcome_id, "decision_id": decision_id,
+            "verified_decision": body.verified_decision, "predicted_decision": row.decision,
+            "matches_prediction": matches,
+            "learning_status": "recorded; attribution is required before reliability updates"}
+
+@app.get("/api/v1/decisions/{decision_id}/feedback")
+def get_feedback(decision_id: str):
+    with SessionLocal() as db:
+        if db.get(DecisionRow, decision_id) is None:
+            raise HTTPException(404, "Decision not found")
+        return repositories.load_outcome(db, decision_id)
 
 @app.get("/api/v1/ledger/verify")
 def verify_ledger():

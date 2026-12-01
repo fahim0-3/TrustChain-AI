@@ -18,6 +18,8 @@ Phase 1 is complete as the foundation baseline: React/Vite with Tailwind and the
 
 `POST /api/v1/cases`, `POST /api/v1/cases/{id}/documents`, `POST /api/v1/cases/{id}/structured-evidence`, `POST /api/v1/cases/{id}/analyze`, `GET /api/v1/cases/{id}/evidence`, `GET /api/v1/cases/{id}/graph`, `GET /api/v1/decisions/{id}/export`, `GET /api/v1/ledger/verify`, and `GET /api/v1/dashboard/metrics`.
 
+`POST /api/v1/decisions/{id}/feedback` records a single verified outcome, compares it with the recorded prediction, and appends an outcome event to the audit ledger. Feedback can cite only evidence already used by the decision. `GET /api/v1/decisions/{id}/feedback` returns the saved outcome. Reliability changes are intentionally deferred until attribution identifies a responsible source.
+
 No benchmark values are reported until measured against a frozen dataset.
 
 ## Phase 2 progress

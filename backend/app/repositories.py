@@ -2,7 +2,7 @@ import json
 import uuid
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation, Audit, SourceReliability
+from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation, Audit, SourceReliability, Outcome
 
 
 def source_reliability(db: Session, source_ids: set[str]) -> dict[str, float]:
@@ -16,6 +16,25 @@ def save_audit(db: Session, decision_id: str, audit: dict) -> None:
     db.add(Audit(id=str(uuid.uuid4()), decision_id=decision_id, verdict=audit["verdict"],
                  findings_json=audit["findings"], cited_evidence_ids_json=audit["cited_evidence_ids"],
                  auditor_version=audit["auditor_version"]))
+    db.commit()
+
+
+def load_outcome(db: Session, decision_id: str) -> dict | None:
+    row = db.scalar(select(Outcome).where(Outcome.decision_id == decision_id))
+    if row is None:
+        return None
+    decision = db.get(Decision, decision_id)
+    return {"id": row.id, "decision_id": row.decision_id,
+            "verified_decision": row.verified_decision, "verified_by": row.verified_by,
+            "verification_note": row.verification_note, "evidence": row.evidence_json,
+            "matches_prediction": bool(decision and row.verified_decision == decision.decision),
+            "received_at": row.received_at.isoformat()}
+
+
+def save_outcome(db: Session, data: dict) -> None:
+    db.add(Outcome(id=data["id"], decision_id=data["decision_id"],
+                   verified_decision=data["verified_decision"], verified_by=data["verified_by"],
+                   verification_note=data["verification_note"], evidence_json=data["evidence"]))
     db.commit()
 
 def save_policy_checks(db: Session, case_id: str, bundle, checks: list[dict]) -> None:

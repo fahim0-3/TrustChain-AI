@@ -47,8 +47,8 @@ class DecisionReport(BaseModel):
 
 class FeedbackRequest(BaseModel):
     verified_decision: DecisionState
-    verified_by: str = Field(min_length=1)
-    note: str = ""
+    verified_by: str = Field(min_length=1, max_length=255)
+    note: str = Field(default="", max_length=4000)
     evidence: list[str] = Field(default_factory=list)
 
 
