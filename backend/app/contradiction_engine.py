@@ -4,6 +4,8 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from itertools import combinations
 
+from .currency import normalize_currency
+
 
 def _number(value):
     try:
@@ -19,22 +21,35 @@ def detect(claims: list[dict], prior_invoices: list[dict] | None = None, toleran
     findings = []
 
     def add(kind, severity, first, second, rationale):
-        findings.append({"type": kind, "severity": severity, "score": 1.0,
+        finding = {"type": kind, "severity": severity, "score": 1.0,
             "field": first["field_name"], "claim_a_id": first.get("claim_id"),
             "claim_b_id": second.get("claim_id") if second else None,
             "evidence_ids": list(dict.fromkeys([first["evidence_id"]] + ([second["evidence_id"]] if second else []))),
-            "values": [first["value"]] + ([second["value"]] if second else []), "rationale": rationale, "status": "open"})
+            "values": [first["value"]] + ([second["value"]] if second else []), "rationale": rationale, "status": "open"}
+        if kind == "CURRENCY":
+            finding["currencies"] = [normalize_currency(first.get("currency"))]
+            if second:
+                finding["currencies"].append(normalize_currency(second.get("currency")))
+        findings.append(finding)
+
+    def compare_amounts(first, second, rationale):
+        first_currency = normalize_currency(first.get("currency"))
+        second_currency = normalize_currency(second.get("currency"))
+        if first_currency != second_currency:
+            add("CURRENCY", "high", first, second,
+                f"Cannot compare {first_currency or 'unspecified currency'} with "
+                f"{second_currency or 'unspecified currency'}; currency conversion is not configured.")
+            return
+        a, b = _number(first["value"]), _number(second["value"])
+        if a is not None and b is not None and abs(a - b) > tolerance:
+            add("NUMERIC", "high", first, second, rationale)
 
     for field in ("amount", "payment_amount"):
         for first, second in combinations(by_field[field], 2):
-            a, b = _number(first["value"]), _number(second["value"])
-            if a is not None and b is not None and abs(a - b) > tolerance:
-                add("NUMERIC", "high", first, second, f"Conflicting {field} values exceed tolerance {tolerance}.")
+            compare_amounts(first, second, f"Conflicting {field} values exceed tolerance {tolerance}.")
     for first in by_field["amount"]:
         for second in by_field["payment_amount"]:
-            a, b = _number(first["value"]), _number(second["value"])
-            if a is not None and b is not None and abs(a - b) > tolerance:
-                add("NUMERIC", "high", first, second, "Invoice amount differs from payment amount.")
+            compare_amounts(first, second, "Invoice amount differs from payment amount.")
     for field in ("invoice_id", "vendor", "date", "payment_status"):
         for first, second in combinations(by_field[field], 2):
             if str(first["value"]).strip().casefold() == str(second["value"]).strip().casefold():
