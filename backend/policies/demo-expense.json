@@ -3,7 +3,7 @@
   "version": 1,
   "rules": [
     {"key": "core-evidence", "required_evidence": ["amount", "vendor", "invoice_id"], "on_missing": "MANUAL_REVIEW"},
-    {"key": "manager-approval", "condition": {"field": "amount", "operator": "gt", "value": 20000, "currency": "INR"}, "required_evidence": ["manager_approval"], "on_missing": "MANUAL_REVIEW"},
+    {"key": "manager-approval", "condition": {"field": "amount", "operator": "gt", "value": 20000}, "required_evidence": ["manager_approval"], "required_values": {"manager_approval": true}, "on_missing": "MANUAL_REVIEW", "on_fail": "MANUAL_REVIEW"},
     {"key": "prohibited-category", "condition": {"field": "category", "operator": "in", "value": ["disallowed", "prohibited"]}, "on_match": "REJECT"}
   ]
 }

@@ -2,7 +2,20 @@ import json
 import uuid
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction
+from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation
+
+def save_policy_checks(db: Session, case_id: str, bundle, checks: list[dict]) -> None:
+    policy = db.scalar(select(Policy).where(Policy.policy_key == bundle.policy_key, Policy.version == bundle.version, Policy.content_hash == bundle.content_hash))
+    if policy is None:
+        policy = Policy(id=str(uuid.uuid4()), policy_key=bundle.policy_key, version=bundle.version, name=bundle.policy_key, definition_json=bundle.model_dump(exclude={"content_hash"}), content_hash=bundle.content_hash, status="active")
+        db.add(policy)
+        db.flush()
+    for old in db.scalars(select(PolicyEvaluation).where(PolicyEvaluation.case_id == case_id)).all():
+        db.delete(old)
+    db.flush()
+    for check in checks:
+        db.add(PolicyEvaluation(id=str(uuid.uuid4()), case_id=case_id, policy_id=policy.id, status=check["status"], inputs_json={"rule": check["policy"], "values": check["inputs"], "action": check["action"]}, required_evidence_json=check["missing_evidence"] + check["invalid_evidence"], evidence_ids_json=check["evidence_ids"], explanation=check["explanation"]))
+    db.commit()
 
 def prior_invoice_keys(db: Session, case_id: str) -> list[dict]:
     rows = db.scalars(select(Claim).where(Claim.case_id != case_id, Claim.field_name.in_(["invoice_id", "vendor", "amount", "date"]))).all()

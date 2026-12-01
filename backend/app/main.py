@@ -22,6 +22,7 @@ from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
 from .contradiction_engine import detect
+from .policy_engine import evaluate
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -130,29 +131,14 @@ def analyze(case_id: str):
     with SessionLocal() as db:
         contradictions = detect(case["claims"], repositories.prior_invoice_keys(db, case_id))
         repositories.replace_contradictions(db, case_id, contradictions)
-    missing = [x for x in ["amount","vendor","invoice_id"] if x not in fields]
-    amounts = [float(c["value"]) for c in fields.get("amount",[]) if isinstance(c["value"], (int,float))]
-    checks = []
-    rejected = False
-    policy_rules = [rule.model_dump(exclude_none=True) for rule in DEMO_POLICY.rules]
-    for rule in policy_rules:
-        condition = rule.get("condition", {})
-        field = condition.get("field")
-        values = [claim["value"] for claim in fields.get(field, [])]
-        matched = False
-        if field and values:
-            operator, expected = condition.get("operator"), condition.get("value")
-            try:
-                matched = any((operator == "gt" and float(v) > float(expected)) or (operator == "gte" and float(v) >= float(expected)) or (operator == "in" and str(v).casefold() in {str(x).casefold() for x in expected}) or (operator == "equals" and str(v).casefold() == str(expected).casefold()) for v in values)
-            except (TypeError, ValueError):
-                matched = False
-        missing_for_rule = [item for item in rule.get("required_evidence", []) if item not in fields] if not field or matched else []
-        status = "NOT_APPLICABLE" if field and not matched else "PENDING" if missing_for_rule else "FAIL" if matched and rule.get("on_match") == "REJECT" else "PASS"
-        checks.append({"policy": rule.get("key", rule.get("name", "unnamed")), "status": status, "missing_evidence": missing_for_rule})
-        rejected = rejected or status == "FAIL"
+    checks = evaluate(DEMO_POLICY, case["claims"])
+    missing = list(dict.fromkeys(item for check in checks for item in check["missing_evidence"]))
+    rejected = any(check["action"] == "REJECT" for check in checks)
+    with SessionLocal() as db:
+        repositories.save_policy_checks(db, case_id, DEMO_POLICY, checks)
     processing_pending = any(d["extraction_status"] != "complete" for d in case["documents"])
     audit_verdict = "INSUFFICIENT"  # Independent auditor is a Phase 4 capability.
-    decision = "REJECT" if rejected else "MANUAL_REVIEW" if missing or contradictions or processing_pending or audit_verdict != "AGREE" or any(c["status"] == "PENDING" for c in checks) else "APPROVE"
+    decision = "REJECT" if rejected else "MANUAL_REVIEW" if missing or contradictions or processing_pending or audit_verdict != "AGREE" or any(c["action"] == "MANUAL_REVIEW" for c in checks) else "APPROVE"
     document_evidence = [{"evidence_id": d["id"], "filename": d["filename"], "sha256": d["sha256"], "extraction_status": d["extraction_status"]} for d in case["documents"]]
     cited = list(dict.fromkeys(c["evidence_id"] for c in case["claims"]))
     cited.extend(d["id"] for d in case["documents"] if d["id"] not in cited)
