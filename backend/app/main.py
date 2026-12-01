@@ -19,7 +19,7 @@ from . import repositories
 from .models import Decision as DecisionRow
 from sqlalchemy import select
 from .document_text import extract_pages, DocumentParsingError
-from .policy_config import load_bundle
+from .policy_config import load_bundle, resolve_bundle
 from .storage import get_storage
 from .chunking import chunk_pages
 from .embeddings import embed_texts
@@ -29,6 +29,7 @@ from .contracts import FeedbackRequest, AttributionRequest, ReplayRequest
 from .contradiction_engine import detect
 from .policy_engine import evaluate
 from .decision_audit import audit_proposal, calculate_score, decision_gate
+from .currency import normalize_currency, parse_amount
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -93,6 +94,7 @@ async def security_middleware(request, call_next):
 DATA = Path(os.getenv("STORAGE_DIR", "backend/.data/uploads")); DATA.mkdir(parents=True, exist_ok=True)
 GENESIS = "0" * 64
 POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "demo-expense.json"
+POLICY_DIR = POLICY_PATH.parent
 DEMO_POLICY = load_bundle(POLICY_PATH)
 
 class CaseCreate(BaseModel):
@@ -102,6 +104,7 @@ class CaseCreate(BaseModel):
 class StructuredEvidence(BaseModel):
     facts: dict[str, Any]
     source_name: str = "structured payment record"
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
 
 
 class DemoLogin(BaseModel):
@@ -120,14 +123,15 @@ def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str,
     patterns = {"amount": r"(?:total|amount|claim|paid|payment)\s*[:=]?\s*(?:INR|₹|Rs\.?|USD|\$)?\s*([\d,]+(?:\.\d{1,2})?)", "invoice_id": r"(?:invoice(?:\s*(?:no|number|#))?|inv)\s*[:#= -]*([A-Z0-9-]{3,})", "vendor": r"(?:vendor|supplier)\s*[:=]\s*([^\r\n,;]{2,80})", "category": r"category\s*[:=]\s*([^\r\n,;]{2,60})", "date": r"date\s*[:=]\s*(\d{4}-\d{2}-\d{2})"}
     claims = []
     # A leading digit is required: a comma after "amount" is not a number.
-    patterns["amount"] = r"(?:total|amount|claim|paid|payment)\s*[:=]?\s*(?:INR|₹|Rs\.?|USD|\$)?\s*(\d[\d,]*(?:\.\d{1,2})?)"
+    patterns["amount"] = r"(?:total|amount|claim|paid|payment)\s*[:=]?\s*(INR|₹|Rs\.?|USD|\$|EUR|€|GBP|£)?\s*(\d[\d,]*(?:\.\d{1,2})?)"
     # Match a complete, labelled invoice ID; do not match "Inv" inside "Invoice".
     patterns["invoice_id"] = r"\b(?:invoice|inv)(?:\s*(?:id|no|number|#))?\s*[:#=]\s*([A-Z0-9-]{3,})"
     patterns["payment_status"] = r"\bpayment\s+status\s*[:=]\s*(paid|unpaid|pending)\b"
     patterns["manager_approval"] = r"\bmanager\s+approval\s*[:=]\s*(yes|no|approved|denied)\b"
     for field, pattern in patterns.items():
         for m in re.finditer(pattern, text, re.I):
-            value: Any = m.group(1).strip()
+            value: Any = m.group(2).strip() if field == "amount" else m.group(1).strip()
+            currency = normalize_currency(m.group(1)) if field == "amount" else None
             if field == "amount":
                 try:
                     value = float(value.replace(",", ""))
@@ -135,7 +139,7 @@ def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str,
                     continue
             if field == "manager_approval":
                 value = value.lower() in {"yes", "approved"}
-            claims.append({"evidence_id": eid, "field_name": field, "value": value, "document_id": eid, "page": page, "char_start": m.start(), "char_end": m.end(), "text_span": text[max(0,m.start()-50):m.end()+50], "extraction_confidence": .72, "entity_key": filename})
+            claims.append({"evidence_id": eid, "field_name": field, "value": value, "currency": currency, "document_id": eid, "page": page, "char_start": m.start(), "char_end": m.end(), "text_span": text[max(0,m.start()-50):m.end()+50], "extraction_confidence": .72, "entity_key": filename})
     return claims
 
 @app.get("/health")
@@ -189,15 +193,24 @@ def add_structured(case_id: str, body: StructuredEvidence):
     with SessionLocal() as db: case = repositories.load_case(db, case_id)
     if case is None: raise HTTPException(404, "Case not found")
     eid = str(uuid.uuid4())
-    for key, value in body.facts.items(): case["claims"].append({"evidence_id": eid, "field_name": key, "value": value, "document_id": None, "text_span": body.source_name, "extraction_confidence": 1.0, "entity_key": "structured"})
+    for key, value in body.facts.items(): case["claims"].append({"evidence_id": eid, "field_name": key, "value": value, "currency": normalize_currency(body.currency) if key in {"amount", "payment_amount"} else None, "document_id": None, "text_span": body.source_name, "extraction_confidence": 1.0, "entity_key": "structured"})
     with SessionLocal() as db:
-        repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); repositories.sync_evidence_relations(db, case_id); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": body.facts}, db)
+        repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); repositories.sync_evidence_relations(db, case_id); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": body.facts, "currency": normalize_currency(body.currency)}, db)
     return {"evidence_id": eid}
 
 @app.post("/api/v1/cases/{case_id}/analyze")
 def analyze(case_id: str):
+    with SessionLocal() as db:
+        source_case = repositories.load_case(db, case_id)
+    if source_case is None:
+        raise HTTPException(404, "Case not found")
+    effective_date = datetime.fromisoformat(source_case["created_at"]).date()
     try:
-        state = run_decision(case_id, DEMO_POLICY)
+        bundle = resolve_bundle(POLICY_DIR, effective_date)
+    except LookupError as error:
+        raise HTTPException(409, str(error)) from error
+    try:
+        state = run_decision(case_id, bundle)
     except LookupError as error:
         raise HTTPException(404, str(error)) from error
     case = state["case"]
@@ -230,8 +243,8 @@ def analyze(case_id: str):
         "workflow_errors": state["errors"],
         "versions": {
             "workflow": WORKFLOW_VERSION,
-            "policy_bundle": f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}",
-            "policy_hash": DEMO_POLICY.content_hash,
+            "policy_bundle": f"{bundle.policy_key}-{bundle.version}",
+            "policy_hash": bundle.content_hash,
             "extractor": "regex-v1",
         },
     }
@@ -424,6 +437,11 @@ def replay_decision(decision_id: str, body: ReplayRequest):
         case = repositories.load_case(db, original_row.case_id)
         prior_invoices = repositories.prior_invoice_keys(db, original_row.case_id)
         reliability = repositories.source_reliability(db, {claim["evidence_id"] for claim in case["claims"]})
+        pinned_hash = original_row.report_json.get("versions", {}).get("policy_hash")
+    try:
+        bundle = resolve_bundle(POLICY_DIR, datetime.fromisoformat(case["created_at"]).date(), pinned_hash)
+    except LookupError as error:
+        raise HTTPException(409, str(error)) from error
     claims_by_id = {claim["claim_id"]: claim for claim in case["claims"]}
     override_records = []
     seen_overrides = set()
@@ -442,7 +460,7 @@ def replay_decision(decision_id: str, body: ReplayRequest):
                                  "original_value": original_value,
                                  "normalized_value_json": override.normalized_value_json})
 
-    checks = evaluate(DEMO_POLICY, case["claims"])
+    checks = evaluate(bundle, case["claims"])
     contradictions = detect(case["claims"], prior_invoices)
     missing = list(dict.fromkeys(field for check in checks for field in check["missing_evidence"]))
     processing_pending = any(doc["extraction_status"] != "complete" for doc in case["documents"])
@@ -455,8 +473,8 @@ def replay_decision(decision_id: str, body: ReplayRequest):
     proposal = {"decision": proposed, "rationale": "Counterfactual proposal from overridden evidence snapshot.",
                 "evidence_ids": list(dict.fromkeys([claim["evidence_id"] for claim in case["claims"]] + [doc["id"] for doc in case["documents"]])),
                 "proposal_source": "deterministic-replay-v1"}
-    audit = audit_proposal(case, DEMO_POLICY, proposal, checks, contradictions, prior_invoices)
-    breakdown = calculate_score(case, DEMO_POLICY, checks, contradictions, audit, reliability)
+    audit = audit_proposal(case, bundle, proposal, checks, contradictions, prior_invoices)
+    breakdown = calculate_score(case, bundle, checks, contradictions, audit, reliability)
     decision_value, reasons = decision_gate(case, checks, contradictions, audit, breakdown)
     result_id = str(uuid.uuid4())
     replay_id = str(uuid.uuid4())
@@ -469,8 +487,8 @@ def replay_decision(decision_id: str, body: ReplayRequest):
         "missing_evidence": missing, "policy_checks": checks, "audit": audit,
         "replay": {"replay_id": replay_id, "original_decision_id": decision_id, "overrides": override_records, "reason": body.reason, "change_detected": changed},
         "versions": {"workflow": original_row.report_json.get("versions", {}).get("workflow", WORKFLOW_VERSION),
-                     "policy_bundle": f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}",
-                     "policy_hash": DEMO_POLICY.content_hash, "extractor": "replay-snapshot"},
+                     "policy_bundle": f"{bundle.policy_key}-{bundle.version}",
+                     "policy_hash": bundle.content_hash, "extractor": "replay-snapshot"},
     }
     with SessionLocal() as db:
         report["ledger_event_hash"] = ledger_add("DECISION_REPLAYED", result_id, report, db)

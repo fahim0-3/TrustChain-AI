@@ -9,7 +9,7 @@ BUNDLE = load_bundle(Path("policies/demo-expense.json"))
 
 
 def claim(field, value, evidence="doc"):
-    return {"field_name": field, "value": value, "evidence_id": evidence}
+    return {"field_name": field, "value": value, "currency": "INR" if field in {"amount", "payment_amount"} else None, "evidence_id": evidence}
 
 
 class PolicyEngineTests(unittest.TestCase):

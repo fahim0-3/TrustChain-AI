@@ -11,7 +11,7 @@ BUNDLE = load_bundle(Path("policies/demo-expense.json"))
 
 def case_with(*facts, documents=None):
     return {"documents": documents or [], "claims": [
-        {"claim_id": f"claim-{index}", "field_name": field, "value": value,
+        {"claim_id": f"claim-{index}", "field_name": field, "value": value, "currency": "INR" if field in {"amount", "payment_amount"} else None,
          "evidence_id": f"source-{index}", "verification_status": "unverified"}
         for index, (field, value) in enumerate(facts)]}
 

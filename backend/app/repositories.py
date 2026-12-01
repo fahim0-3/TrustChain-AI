@@ -187,7 +187,7 @@ def save_document(db: Session, case_id: str, data: dict):
 def save_claims(db: Session, case_id: str, claims: list[dict]):
     entity_types = {"vendor": "VENDOR", "invoice_id": "INVOICE"}
     for c in claims:
-        db.add(Claim(id=str(uuid.uuid4()), case_id=case_id, document_id=c.get("document_id"), field_name=c["field_name"], normalized_value_json={"value":c["value"]}, raw_text=str(c.get("text_span", "")), source_locator_json={"page":c.get("page"), "char_start":c.get("char_start"), "char_end":c.get("char_end"), "evidence_id":c["evidence_id"]}, extraction_confidence=c["extraction_confidence"], verification_status="unverified"))
+        db.add(Claim(id=str(uuid.uuid4()), case_id=case_id, document_id=c.get("document_id"), field_name=c["field_name"], normalized_value_json={"value":c["value"]}, raw_text=str(c.get("text_span", "")), source_locator_json={"page":c.get("page"), "char_start":c.get("char_start"), "char_end":c.get("char_end"), "evidence_id":c["evidence_id"], "currency":c.get("currency")}, extraction_confidence=c["extraction_confidence"], verification_status="unverified"))
         if c["field_name"] in entity_types and isinstance(c["value"], str):
             existing = db.scalar(select(Entity).where(Entity.case_id == case_id, Entity.entity_type == entity_types[c["field_name"]], Entity.canonical_name == c["value"]))
             if existing is None:
@@ -203,7 +203,7 @@ def load_case(db: Session, case_id: str) -> dict | None:
     if row is None: return None
     docs = db.scalars(select(Document).where(Document.case_id == case_id)).all()
     claims = db.scalars(select(Claim).where(Claim.case_id == case_id)).all()
-    return {"id":row.id,"title":row.title,"claim_type":row.claim_type,"created_at":row.created_at.isoformat(),"documents":[{"id":d.id,"filename":d.filename,"mime_type":d.mime_type,"sha256":d.sha256,"size":d.metadata_json.get("size",0),"extraction_status":d.extraction_status} for d in docs],"claims":[{"claim_id":c.id,"evidence_id":c.source_locator_json.get("evidence_id", c.id),"field_name":c.field_name,"value":c.normalized_value_json.get("value"),"document_id":c.document_id,"page":c.source_locator_json.get("page"),"char_start":c.source_locator_json.get("char_start"),"char_end":c.source_locator_json.get("char_end"),"text_span":c.raw_text,"extraction_confidence":c.extraction_confidence,"verification_status":c.verification_status,"entity_key":"persisted"} for c in claims]}
+    return {"id":row.id,"title":row.title,"claim_type":row.claim_type,"created_at":row.created_at.isoformat(),"documents":[{"id":d.id,"filename":d.filename,"mime_type":d.mime_type,"sha256":d.sha256,"size":d.metadata_json.get("size",0),"extraction_status":d.extraction_status} for d in docs],"claims":[{"claim_id":c.id,"evidence_id":c.source_locator_json.get("evidence_id", c.id),"field_name":c.field_name,"value":c.normalized_value_json.get("value"),"currency":c.source_locator_json.get("currency"),"document_id":c.document_id,"page":c.source_locator_json.get("page"),"char_start":c.source_locator_json.get("char_start"),"char_end":c.source_locator_json.get("char_end"),"text_span":c.raw_text,"extraction_confidence":c.extraction_confidence,"verification_status":c.verification_status,"entity_key":"persisted"} for c in claims]}
 
 def save_decision(db: Session, report: dict):
     db.add(Decision(id=report["decision_id"], case_id=report["case_id"], decision=report["decision"], report_json=report, trust_score=report["trust_score"])); db.commit()

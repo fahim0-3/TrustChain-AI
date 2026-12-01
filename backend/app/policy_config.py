@@ -1,6 +1,7 @@
 """Validated, declarative policy bundle loaded at startup."""
 import hashlib
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,8 +17,8 @@ class Condition(BaseModel):
 
     @model_validator(mode="after")
     def validate_shape(self):
-        if self.currency is not None:
-            raise ValueError("Currency-aware conditions require normalized currency support")
+        if self.currency is not None and (self.operator not in {"gt", "gte", "lt", "lte", "equals", "not_equals"} or len(self.currency) != 3):
+            raise ValueError("Currency is supported only for numeric comparisons with an ISO currency code")
         if self.operator in {"all", "any"}:
             if not self.conditions or self.field is not None:
                 raise ValueError("all/any require child conditions and no field")
@@ -52,7 +53,15 @@ class PolicyBundle(BaseModel):
     policy_key: str = Field(min_length=1)
     version: int = Field(ge=1)
     rules: list[PolicyRule] = Field(min_length=1)
+    active_from: date | None = None
+    active_to: date | None = None
     content_hash: str = ""
+
+    @model_validator(mode="after")
+    def validate_period(self):
+        if self.active_from and self.active_to and self.active_to < self.active_from:
+            raise ValueError("Policy active_to must not precede active_from")
+        return self
 
 
 def load_bundle(path: Path) -> PolicyBundle:
@@ -63,3 +72,18 @@ def load_bundle(path: Path) -> PolicyBundle:
         raise ValueError("Policy rule keys must be unique")
     bundle.content_hash = hashlib.sha256(raw).hexdigest()
     return bundle
+
+
+def resolve_bundle(directory: Path, effective_date: date, content_hash: str | None = None) -> PolicyBundle:
+    bundles = [load_bundle(path) for path in sorted(directory.glob("*.json"))]
+    if content_hash:
+        pinned = [bundle for bundle in bundles if bundle.content_hash == content_hash]
+        if not pinned:
+            raise LookupError("Pinned policy bundle is not available")
+        return pinned[0]
+    candidates = [bundle for bundle in bundles
+                  if (bundle.active_from is None or bundle.active_from <= effective_date)
+                  and (bundle.active_to is None or effective_date <= bundle.active_to)]
+    if not candidates:
+        raise LookupError("No policy bundle is active for this case date")
+    return max(candidates, key=lambda bundle: (bundle.active_from or date.min, bundle.version))

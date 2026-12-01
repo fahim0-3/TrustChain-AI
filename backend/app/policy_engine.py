@@ -55,4 +55,17 @@ def evaluate(bundle: PolicyBundle, claims: list[dict]) -> list[dict]:
             "missing_evidence": missing, "invalid_evidence": invalid,
             "inputs": {field: [claim["value"] for claim in fields.get(field, [])] for field in set(rule.required_evidence) | ({rule.condition.field} if rule.condition and rule.condition.field else set())},
             "explanation": f"Rule {rule.key}: {status.lower().replace('_', ' ')}."})
+    required_currencies = {rule.condition.currency for rule in bundle.rules if rule.condition and rule.condition.currency}
+    if required_currencies:
+        expected_currency = next(iter(required_currencies)) if len(required_currencies) == 1 else None
+        currency_issues = [claim for claim in fields.get("amount", []) + fields.get("payment_amount", [])
+                           if not expected_currency or claim.get("currency") != expected_currency]
+        if currency_issues:
+            core = next((check for check in checks if check["policy"] == "core-evidence"), None)
+            if core:
+                core["status"] = "PENDING"
+                core["action"] = "MANUAL_REVIEW"
+                core["invalid_evidence"] = list(dict.fromkeys(core["invalid_evidence"] + ["amount_currency"]))
+                core["evidence_ids"] = list(dict.fromkeys(core["evidence_ids"] + [claim["evidence_id"] for claim in currency_issues]))
+                core["explanation"] = "Amount currency is missing, unsupported, or differs from the configured policy currency."
     return checks

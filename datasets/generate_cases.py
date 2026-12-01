@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 def claim(field, value, source):
-    return {"field_name": field, "value": value, "evidence_id": source,
+    return {"field_name": field, "value": value, "currency": "INR" if field in {"amount", "payment_amount"} else None, "evidence_id": source,
             "claim_id": f"claim-{source}", "verification_status": "unverified"}
 
 

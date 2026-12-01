@@ -14,7 +14,7 @@ def case_with(*facts):
         "id": "case-1",
         "documents": [],
         "claims": [
-            {"claim_id": f"claim-{index}", "field_name": field, "value": value, "evidence_id": f"source-{index}"}
+            {"claim_id": f"claim-{index}", "field_name": field, "value": value, "currency": "INR" if field in {"amount", "payment_amount"} else None, "evidence_id": f"source-{index}"}
             for index, (field, value) in enumerate(facts)
         ],
     }
