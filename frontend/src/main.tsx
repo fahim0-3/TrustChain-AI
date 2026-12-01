@@ -93,6 +93,25 @@ function App() {
     }
   }
 
+  async function refreshGraph(currentCaseId: string) {
+    const response = await apiFetch(`${API}/cases/${currentCaseId}/graph`);
+    if (!response.ok) return;
+    const raw = await response.json();
+    const types = new Map<string, number>();
+    const ranks: Record<string, number> = {
+      Case:0, Document:1, EvidenceSource:1, Chunk:2, Claim:3, Entity:4,
+      Policy:4, PolicyCheck:5, Decision:6, Audit:7, Outcome:8, Attribution:8, Replay:9,
+    };
+    const nodes: Node[] = raw.nodes.map((item: {id:string;type:string;label:string;text?:string;note?:string;rationale?:string;explanation?:string;findings?:string[];reasons?:string[]}) => {
+      const index = types.get(item.type) ?? 0;
+      types.set(item.type, index + 1);
+      const rank = ranks[item.type] ?? 4;
+      const detail = item.text || item.note || item.rationale || item.explanation || item.findings?.join('\n') || item.reasons?.join('\n') || item.label;
+      return {id:item.id,position:{x:rank*240,y:index*110},data:{label:item.label,sourceText:detail},style:{width:190,border:'1px solid #b8d0c7',borderRadius:8,padding:8,fontSize:12,background:'#fff'}};
+    });
+    setGraph({nodes,edges:raw.edges.map((edge:{source:string;target:string;type:string},index:number) => ({id:`edge-${index}`,source:edge.source,target:edge.target,label:edge.type,style:{stroke:'#7b9d91'}}))});
+  }
+
   function showLedger() {
     setActiveView('ledger');
     setNotice('');
@@ -186,18 +205,7 @@ function App() {
         setClaims([]);
         setAttributionContributor('');
       }
-      const graphResponse = await apiFetch(`${API}/cases/${currentCase.id}/graph`);
-      if (graphResponse.ok) {
-        const raw = await graphResponse.json();
-        const types = new Map<string, number>();
-        const nodes: Node[] = raw.nodes.map((item: {id:string;type:string;label:string;text?:string}) => {
-          const index = types.get(item.type) ?? 0;
-          types.set(item.type, index + 1);
-          const rank = {Case:0,Document:1,Chunk:2,Claim:3,Entity:4,Policy:4}[item.type as 'Case'|'Document'|'Chunk'|'Claim'|'Entity'|'Policy'] ?? 4;
-          return {id:item.id,position:{x:rank*240,y:index*110},data:{label:item.label,sourceText:item.text},style:{width:190,border:'1px solid #b8d0c7',borderRadius:8,padding:8,fontSize:12,background:'#fff'}};
-        });
-        setGraph({nodes,edges:raw.edges.map((edge:{source:string;target:string;type:string},index:number) => ({id:`edge-${index}`,source:edge.source,target:edge.target,label:edge.type,style:{stroke:'#7b9d91'}}))});
-      }
+      await refreshGraph(currentCase.id);
       setFiles([]);
       if (uploadInput.current) uploadInput.current.value = '';
       setPaymentVendor('');
@@ -226,6 +234,7 @@ function App() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Could not record verified outcome');
       setOutcomeMatches(data.matches_prediction);
+      if (caseId) await refreshGraph(caseId);
       setNotice(`Verified outcome recorded. ${data.matches_prediction ? 'It matches' : 'It differs from'} the recorded decision.`);
       await refreshStatus();
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not record feedback.'); }
@@ -246,6 +255,7 @@ function App() {
       setAttributionRationale('');
       const saved = await apiFetch(`${API}/decisions/${report.decision_id}/attribution`);
       if (saved.ok) setAttributions(await saved.json());
+      if (caseId) await refreshGraph(caseId);
       setNotice(data.reliability_updated ? 'Attribution recorded and source reliability updated.' : 'Attribution recorded. Source reliability was not changed.');
       await refreshStatus();
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not record error attribution.'); }
@@ -262,6 +272,7 @@ function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Could not run replay');
+      if (caseId) await refreshGraph(caseId);
       setNotice(`Replay result: ${data.decision}. ${data.replay.change_detected ? 'The decision changed.' : 'The decision stayed the same.'}`);
       await refreshStatus();
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not run replay.'); }

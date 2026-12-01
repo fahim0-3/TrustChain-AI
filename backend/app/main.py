@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from .database import check_database, SessionLocal
 from . import repositories
-from .models import Decision as DecisionRow
+from .models import Decision as DecisionRow, Audit as AuditRow, Outcome as OutcomeRow, Attribution as AttributionRow, Replay as ReplayRow
 from sqlalchemy import select
 from .document_text import extract_pages, DocumentParsingError
 from .policy_config import load_bundle, resolve_bundle
@@ -31,9 +31,9 @@ from .policy_engine import evaluate
 from .decision_audit import audit_proposal, calculate_score, decision_gate
 from .currency import normalize_currency, parse_amount
 from .ledger import GENESIS_HASH, build_ledger_record, verify_ledger_events
+from .graph_projection import build_case_graph
 import numpy as np
 from starlette.concurrency import run_in_threadpool
-import networkx as nx
 
 app = FastAPI(title="TrustChain AI", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["Authorization", "Content-Type"])
@@ -348,38 +348,40 @@ def retrieve(case_id: str, q: str, limit: int = 8):
 
 @app.get("/api/v1/cases/{case_id}/graph")
 def graph(case_id: str):
-    c = get_case(case_id); nodes = [{"id": case_id,"type":"Case","label":c["title"]}]; edges = []
-    document_ids = set()
-    for d in c["documents"]:
-        document_ids.add(d["id"]); nodes.append({"id":d["id"],"type":"Document","label":d["filename"]}); edges.append({"source":case_id,"target":d["id"],"type":"HAS_EVIDENCE"})
+    case = get_case(case_id)
     with SessionLocal() as db:
         chunks = repositories.load_chunks(db, case_id)
         entities = repositories.load_entities(db, case_id)
         relations = repositories.load_relations(db, case_id)
-    for chunk in chunks:
-        nodes.append({"id":chunk["id"],"type":"Chunk","label":f"Page {chunk['page_number']}: {chunk['text'][:80]}","page":chunk["page_number"],"text":chunk["text"]})
-        edges.append({"source":chunk["id"],"target":chunk["document_id"],"type":"DERIVED_FROM"})
-    for i,x in enumerate(c["claims"]):
-        claim_id = x.get("claim_id", f"claim-{i}")
-        nodes.append({"id":claim_id,"type":"Claim","label":f"{x['field_name']}: {x['value']}","page":x.get("page"),"text":x.get("text_span")})
-        containing = next((chunk for chunk in chunks if chunk["document_id"] == x.get("document_id") and chunk["page_number"] == x.get("page") and x.get("char_start") is not None and chunk["char_start"] <= x["char_start"] and chunk["char_end"] >= x.get("char_end", x["char_start"])), None)
-        source = containing["id"] if containing else x["evidence_id"] if x["evidence_id"] in document_ids else case_id
-        edges.append({"source":claim_id,"target":source,"type":"DERIVED_FROM" if containing else "SUPPORTS"})
-    for rule in DEMO_POLICY.rules:
-        policy_id = f"policy-{rule.key}"
-        nodes.append({"id":policy_id,"type":"Policy","label":rule.key})
-        edges.append({"source":case_id,"target":policy_id,"type":"EVALUATED_BY"})
-    for entity in entities:
-        nodes.append({"id":entity["id"],"type":"Entity","label":f"{entity['entity_type']}: {entity['canonical_name']}"})
-        for claim in c["claims"]:
-            if (entity["entity_type"] == "VENDOR" and claim["field_name"] == "vendor" or entity["entity_type"] == "INVOICE" and claim["field_name"] == "invoice_id") and claim["value"] == entity["canonical_name"]:
-                edges.append({"source":claim["claim_id"],"target":entity["id"],"type":"ABOUT"})
-    if relations:
-        edges = relations + [edge for edge in edges if edge["type"] == "EVALUATED_BY"]
-    projection = nx.DiGraph()
-    for node in nodes: projection.add_node(node["id"], **{key: value for key, value in node.items() if key != "id"})
-    for edge in edges: projection.add_edge(edge["source"], edge["target"], type=edge["type"])
-    return {"nodes": [{"id": node_id, **attributes} for node_id, attributes in projection.nodes(data=True)], "edges": [{"source": source, "target": target, **attributes} for source, target, attributes in projection.edges(data=True)]}
+        decision_rows = db.scalars(select(DecisionRow).where(DecisionRow.case_id == case_id).order_by(DecisionRow.created_at)).all()
+        decision_ids = [row.id for row in decision_rows]
+        if decision_ids:
+            audit_rows = db.scalars(select(AuditRow).where(AuditRow.decision_id.in_(decision_ids))).all()
+            outcome_rows = db.scalars(select(OutcomeRow).where(OutcomeRow.decision_id.in_(decision_ids))).all()
+            attribution_rows = db.scalars(select(AttributionRow).where(AttributionRow.decision_id.in_(decision_ids))).all()
+            replay_rows = db.scalars(select(ReplayRow).where(ReplayRow.original_decision_id.in_(decision_ids))).all()
+        else:
+            audit_rows, outcome_rows, attribution_rows, replay_rows = [], [], [], []
+
+    decisions = [{"id": row.id, "decision": row.decision, "trust_score": row.trust_score,
+                  "report_json": row.report_json} for row in decision_rows]
+    audits = [{"id": row.id, "decision_id": row.decision_id, "verdict": row.verdict,
+               "findings": row.findings_json, "cited_evidence_ids": row.cited_evidence_ids_json,
+               "auditor_version": row.auditor_version} for row in audit_rows]
+    outcomes = [{"id": row.id, "decision_id": row.decision_id,
+                 "verified_decision": row.verified_decision, "verified_by": row.verified_by,
+                 "verification_note": row.verification_note, "evidence": row.evidence_json,
+                 "received_at": row.received_at.isoformat()} for row in outcome_rows]
+    attributions = [{"id": row.id, "decision_id": row.decision_id, "category": row.category,
+                    "contributors": row.contributors_json, "confidence": row.confidence,
+                    "rationale": row.rationale} for row in attribution_rows]
+    replays = [{"id": row.id, "original_decision_id": row.original_decision_id,
+                "result_decision_id": row.result_decision_id, "overrides": row.overrides_json,
+                "change_detected": row.change_detected, "created_at": row.created_at.isoformat()}
+               for row in replay_rows]
+    rules = [{"key": rule.key} for rule in DEMO_POLICY.rules]
+    return build_case_graph(case, chunks, entities, relations, rules, decisions,
+                            audits, outcomes, attributions, replays)
 
 @app.get("/api/v1/decisions/{decision_id}")
 def decision(decision_id: str):
