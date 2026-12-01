@@ -12,3 +12,4 @@ fastembed==0.7.3
 networkx==3.5
 pytesseract==0.3.13
 Pillow==11.3.0
+langgraph==1.0.4

@@ -21,8 +21,7 @@ from .storage import get_storage
 from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
-from .contradiction_engine import detect
-from .policy_engine import evaluate
+from .decision_workflow import run_proposal, WORKFLOW_VERSION
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -124,25 +123,44 @@ def add_structured(case_id: str, body: StructuredEvidence):
 
 @app.post("/api/v1/cases/{case_id}/analyze")
 def analyze(case_id: str):
-    with SessionLocal() as db: case = repositories.load_case(db, case_id)
-    if case is None: raise HTTPException(404, "Case not found")
-    fields: dict[str,list] = {}
-    for c in case["claims"]: fields.setdefault(c["field_name"], []).append(c)
-    with SessionLocal() as db:
-        contradictions = detect(case["claims"], repositories.prior_invoice_keys(db, case_id))
-        repositories.replace_contradictions(db, case_id, contradictions)
-    checks = evaluate(DEMO_POLICY, case["claims"])
-    missing = list(dict.fromkeys(item for check in checks for item in check["missing_evidence"]))
+    try:
+        state = run_proposal(case_id, DEMO_POLICY)
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+    case = state["case"]
+    contradictions = state["contradictions"]
+    checks = state["policy_checks"]
+    missing = state["missing_evidence"]
+    proposal = state["proposal"]
     rejected = any(check["action"] == "REJECT" for check in checks)
-    with SessionLocal() as db:
-        repositories.save_policy_checks(db, case_id, DEMO_POLICY, checks)
     processing_pending = any(d["extraction_status"] != "complete" for d in case["documents"])
-    audit_verdict = "INSUFFICIENT"  # Independent auditor is a Phase 4 capability.
-    decision = "REJECT" if rejected else "MANUAL_REVIEW" if missing or contradictions or processing_pending or audit_verdict != "AGREE" or any(c["action"] == "MANUAL_REVIEW" for c in checks) else "APPROVE"
+    audit_verdict = "INSUFFICIENT"  # Independent auditor is added in commit 7.
+    decision = "REJECT" if rejected else "MANUAL_REVIEW"
     document_evidence = [{"evidence_id": d["id"], "filename": d["filename"], "sha256": d["sha256"], "extraction_status": d["extraction_status"]} for d in case["documents"]]
-    cited = list(dict.fromkeys(c["evidence_id"] for c in case["claims"]))
-    cited.extend(d["id"] for d in case["documents"] if d["id"] not in cited)
-    did = str(uuid.uuid4()); report = {"decision_id": did, "case_id": case_id, "decision": decision, "trust_score": 75 if missing or contradictions or processing_pending or audit_verdict != "AGREE" else 90, "reasons": ["Independent audit is unavailable; manual review is required." if not rejected else "A configured policy rejected the claim."], "evidence_used": cited, "documents": document_evidence, "claim_count": len(case["claims"]), "contradictions": contradictions, "missing_evidence": missing, "policy_checks": checks, "audit":{"verdict":audit_verdict,"findings":["Independent auditor is not configured; conservative review applied."]}, "versions":{"workflow":"0.1.0","policy_bundle":f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}","policy_hash":DEMO_POLICY.content_hash,"extractor":"regex-v1"}}
+    did = str(uuid.uuid4())
+    report = {
+        "decision_id": did,
+        "case_id": case_id,
+        "decision": decision,
+        "proposed_decision": proposal["decision"],
+        "proposal": proposal,
+        "workflow_stages": state["stages"],
+        "trust_score": 75 if missing or contradictions or processing_pending or audit_verdict != "AGREE" else 90,
+        "reasons": ["A configured policy rejected the claim." if rejected else "Independent audit is unavailable; manual review is required."],
+        "evidence_used": proposal["evidence_ids"],
+        "documents": document_evidence,
+        "claim_count": len(case["claims"]),
+        "contradictions": contradictions,
+        "missing_evidence": missing,
+        "policy_checks": checks,
+        "audit": {"verdict": audit_verdict, "findings": ["Independent auditor is not configured; conservative review applied."]},
+        "versions": {
+            "workflow": WORKFLOW_VERSION,
+            "policy_bundle": f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}",
+            "policy_hash": DEMO_POLICY.content_hash,
+            "extractor": "regex-v1",
+        },
+    }
     with SessionLocal() as db:
         report["ledger_event_hash"] = ledger_add("DECISION_RECORDED", did, report, db)
         repositories.save_decision(db, report)
