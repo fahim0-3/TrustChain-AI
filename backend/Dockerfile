@@ -1,12 +1,14 @@
 FROM python:3.12-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr && rm -rf /var/lib/apt/lists/*
-COPY requirements.txt .
+COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app ./app
-COPY tests ./tests
-COPY alembic.ini ./alembic.ini
-COPY migrations ./migrations
-COPY policies ./policies
+COPY backend/app ./app
+COPY backend/tests ./tests
+COPY backend/alembic.ini ./alembic.ini
+COPY backend/migrations ./migrations
+COPY backend/policies ./policies
+COPY datasets ./datasets
+COPY evaluations ./evaluations
 EXPOSE 8000
 CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
