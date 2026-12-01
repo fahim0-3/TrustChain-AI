@@ -6,6 +6,7 @@ import re
 import secrets
 import uuid
 import time
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from .database import check_database, SessionLocal
 from . import repositories
+from .models import Case as CaseRow, Document as DocumentRow, LedgerEvent as LedgerEventRow
 from .models import Decision as DecisionRow, Audit as AuditRow, Outcome as OutcomeRow, Attribution as AttributionRow, Replay as ReplayRow
 from sqlalchemy import select
 from .document_text import extract_pages, DocumentParsingError
@@ -32,10 +34,13 @@ from .decision_audit import audit_proposal, calculate_score, decision_gate
 from .currency import normalize_currency, parse_amount
 from .ledger import GENESIS_HASH, build_ledger_record, verify_ledger_events
 from .graph_projection import build_case_graph
+from .observability import configure_logging, correlation_id_var, log_event
+from .dashboard import build_dashboard_metrics
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="TrustChain AI", version="0.1.0")
+configure_logging()
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["Authorization", "Content-Type"])
 DEMO_PASSWORD = os.getenv("APP_DEMO_PASSWORD", "local-demo-change-me")
 APP_SECRET = os.getenv("APP_SECRET", "local-only-change-this-secret-before-deployment")
@@ -65,33 +70,52 @@ def valid_session(token: str) -> bool:
 
 @app.middleware("http")
 async def security_middleware(request, call_next):
-    now = time.monotonic()
+    correlation_id = str(uuid.uuid4())
+    request.state.correlation_id = correlation_id
+    context_token = correlation_id_var.set(correlation_id)
+    started_at = time.perf_counter()
+    response = None
     client = request.client.host if request.client else "unknown"
-    recent = [stamp for stamp in _request_times.get(client, []) if now - stamp < 60]
-    if request.url.path.startswith("/api/"):
-        if len(recent) >= RATE_LIMIT_REQUESTS:
-            from starlette.responses import JSONResponse
-            return JSONResponse({"detail": "Request limit exceeded; retry in a minute."}, status_code=429)
-        recent.append(now)
-        _request_times[client] = recent
-    is_public = request.url.path in {"/api/v1/auth/session"} or request.url.path in {"/health", "/docs", "/openapi.json", "/redoc"}
-    if request.url.path.startswith("/api/v1/") and not is_public:
-        authorization = request.headers.get("authorization", "")
-        token = authorization[7:] if authorization.lower().startswith("bearer ") else ""
-        if not valid_session(token):
-            from starlette.responses import JSONResponse
-            response = JSONResponse({"detail": "Sign in to access this workspace."}, status_code=401)
-        else:
-            response = await call_next(request)
-    else:
-        response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    if request.url.path.startswith("/docs") or request.url.path == "/":
-        response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://localhost:8001"
-    return response
+    try:
+        now = time.monotonic()
+        recent = [stamp for stamp in _request_times.get(client, []) if now - stamp < 60]
+        if request.url.path.startswith("/api/"):
+            if len(recent) >= RATE_LIMIT_REQUESTS:
+                from starlette.responses import JSONResponse
+                response = JSONResponse({"detail": "Request limit exceeded; retry in a minute."}, status_code=429)
+            else:
+                recent.append(now)
+                _request_times[client] = recent
+        if response is None:
+            is_public = request.url.path in {"/api/v1/auth/session"} or request.url.path in {"/health", "/docs", "/openapi.json", "/redoc"}
+            if request.url.path.startswith("/api/v1/") and not is_public:
+                authorization = request.headers.get("authorization", "")
+                token = authorization[7:] if authorization.lower().startswith("bearer ") else ""
+                if not valid_session(token):
+                    from starlette.responses import JSONResponse
+                    response = JSONResponse({"detail": "Sign in to access this workspace."}, status_code=401)
+                else:
+                    response = await call_next(request)
+            else:
+                response = await call_next(request)
+        response.headers["X-Correlation-ID"] = correlation_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        if request.url.path.startswith("/docs") or request.url.path == "/":
+            response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://localhost:8001"
+        log_event(logging.INFO, "http.request.completed", method=request.method,
+                  path=request.url.path, status_code=response.status_code,
+                  duration_ms=round((time.perf_counter() - started_at) * 1000, 2))
+        return response
+    except Exception as error:
+        log_event(logging.ERROR, "http.request.failed", method=request.method,
+                  path=request.url.path, error_class=type(error).__name__,
+                  duration_ms=round((time.perf_counter() - started_at) * 1000, 2))
+        raise
+    finally:
+        correlation_id_var.reset(context_token)
 DATA = Path(os.getenv("STORAGE_DIR", "backend/.data/uploads")); DATA.mkdir(parents=True, exist_ok=True)
 GENESIS = GENESIS_HASH
 POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "demo-expense.json"
@@ -256,8 +280,13 @@ def analyze(case_id: str):
     effective_date = datetime.fromisoformat(source_case["created_at"]).date()
     try:
         bundle = resolve_bundle(POLICY_DIR, effective_date)
-    except LookupError as error:
-        raise HTTPException(409, str(error)) from error
+    except LookupError:
+        report = policy_unavailable_report(source_case)
+        with SessionLocal() as db:
+            report["ledger_event_hash"] = ledger_add("DECISION_RECORDED", report["decision_id"], report, db)
+            repositories.save_decision(db, report)
+            repositories.save_audit(db, report["decision_id"], report["audit"])
+        return report
     try:
         state = run_decision(case_id, bundle)
     except LookupError as error:
@@ -279,6 +308,8 @@ def analyze(case_id: str):
         "proposed_decision": proposal["decision"],
         "proposal": proposal,
         "workflow_stages": state["stages"],
+        "workflow_stage_timings_ms": state.get("stage_timings", []),
+        "correlation_id": correlation_id_var.get(),
         "trust_score": breakdown["score"],
         "score_breakdown": breakdown,
         "reasons": state["reasons"],
@@ -304,6 +335,47 @@ def analyze(case_id: str):
         repositories.save_decision(db, report)
         repositories.save_audit(db, did, audit)
     return report
+
+
+def policy_unavailable_report(case: dict[str, Any]) -> dict[str, Any]:
+    """Build a fail-closed review report when no policy applies to the case date."""
+    decision_id = str(uuid.uuid4())
+    evidence_ids = list(dict.fromkeys(
+        [claim["evidence_id"] for claim in case["claims"]]
+        + [document["id"] for document in case["documents"]]
+    ))
+    reason = "No active policy bundle is available for the case date; human review is required."
+    return {
+        "decision_id": decision_id,
+        "case_id": case["id"],
+        "decision": "MANUAL_REVIEW",
+        "proposed_decision": "MANUAL_REVIEW",
+        "proposal": {"decision": "MANUAL_REVIEW", "rationale": reason,
+                     "evidence_ids": evidence_ids, "proposal_source": "policy-unavailable-fallback-v1"},
+        "workflow_stages": ["load_evidence", "resolve_policy_bundle", "decision_gate"],
+        "workflow_stage_timings_ms": [],
+        "correlation_id": correlation_id_var.get(),
+        "trust_score": 0.0,
+        "score_breakdown": {"score": 0.0, "components": {}, "weights": {},
+                            "approve_threshold": 80.0, "version": "trust-score-v1",
+                            "interpretation": "score unavailable; manual review required"},
+        "reasons": [reason],
+        "evidence_used": evidence_ids,
+        "documents": [{"evidence_id": document["id"], "filename": document["filename"],
+                       "sha256": document["sha256"], "extraction_status": document["extraction_status"]}
+                      for document in case["documents"]],
+        "claim_count": len(case["claims"]),
+        "contradictions": [],
+        "missing_evidence": [],
+        "policy_checks": [],
+        "audit": {"verdict": "INSUFFICIENT", "findings": [reason],
+                  "reconstructed_decision": "MANUAL_REVIEW", "cited_evidence_ids": [],
+                  "auditor_version": "independent-auditor-v1"},
+        "workflow_errors": ["policy_bundle_unavailable"],
+        "versions": {"workflow": WORKFLOW_VERSION, "policy_bundle": "unavailable",
+                     "policy_hash": None, "extractor": "regex-v1",
+                     "proposal_provider": "deterministic", "proposal_model": "none"},
+    }
 
 @app.get("/api/v1/cases/{case_id}")
 def get_case(case_id: str):
@@ -382,6 +454,75 @@ def graph(case_id: str):
     rules = [{"key": rule.key} for rule in DEMO_POLICY.rules]
     return build_case_graph(case, chunks, entities, relations, rules, decisions,
                             audits, outcomes, attributions, replays)
+
+
+@app.get("/api/v1/cases/{case_id}/timeline")
+def case_timeline(case_id: str):
+    case = get_case(case_id)
+    with SessionLocal() as db:
+        case_row = db.get(CaseRow, case_id)
+        documents = db.scalars(select(DocumentRow).where(DocumentRow.case_id == case_id)).all()
+        decisions = db.scalars(select(DecisionRow).where(DecisionRow.case_id == case_id).order_by(DecisionRow.created_at)).all()
+        decision_ids = [row.id for row in decisions]
+        if decision_ids:
+            outcomes = db.scalars(select(OutcomeRow).where(OutcomeRow.decision_id.in_(decision_ids))).all()
+            attributions = db.scalars(select(AttributionRow).where(AttributionRow.decision_id.in_(decision_ids))).all()
+            replays = db.scalars(select(ReplayRow).where(ReplayRow.original_decision_id.in_(decision_ids))).all()
+        else:
+            outcomes, attributions, replays = [], [], []
+        event_ids = {case_id, *(item["id"] for item in case["documents"]),
+                     *(item["evidence_id"] for item in case["claims"]), *decision_ids,
+                     *(row.id for row in outcomes), *(row.id for row in attributions),
+                     *(row.id for row in replays)}
+        ledger_rows = db.scalars(select(LedgerEventRow).where(LedgerEventRow.entity_id.in_(event_ids))).all() if event_ids else []
+    events: list[dict[str, Any]] = []
+
+    def add_event(event_id: str, occurred_at: str | None, kind: str, label: str,
+                  details: str | None = None, entity_id: str | None = None):
+        if occurred_at:
+            events.append({"id": event_id, "occurred_at": occurred_at, "kind": kind,
+                           "label": label, "details": details, "entity_id": entity_id})
+
+    add_event(f"case-{case_id}", case_row.created_at.isoformat() if case_row else None,
+              "case", "Case created", case["title"], case_id)
+    for document in documents:
+        add_event(f"document-{document.id}", document.created_at.isoformat(), "document",
+                  "Evidence uploaded", document.filename, document.id)
+    ledger_by_entity: dict[str, list[Any]] = {}
+    for ledger_row in ledger_rows:
+        ledger_by_entity.setdefault(ledger_row.entity_id, []).append(ledger_row)
+        add_event(f"ledger-{ledger_row.sequence_no}", ledger_row.created_at.isoformat(), "ledger",
+                  ledger_row.event_type.replace("_", " ").title(),
+                  f"Sequence {ledger_row.sequence_no} · {ledger_row.event_hash[:12]}", ledger_row.entity_id)
+    for decision_row in decisions:
+        report = decision_row.report_json
+        timings = report.get("workflow_stage_timings_ms", [])
+        timing_by_stage = {item.get("stage"): item for item in timings}
+        for item in timings:
+            add_event(f"stage-{decision_row.id}-{item.get('stage')}", item.get("started_at"),
+                      "workflow", item.get("stage", "Workflow stage").replace("_", " ").title(),
+                      f"{item.get('duration_ms', 0):g} ms", decision_row.id)
+        validation_at = timing_by_stage.get("validate", {}).get("started_at")
+        for index, check in enumerate(report.get("policy_checks", [])):
+            add_event(f"policy-{decision_row.id}-{index}", validation_at, "policy",
+                      f"{check['policy']}: {check['status']}", check.get("explanation"), decision_row.id)
+        add_event(f"decision-{decision_row.id}", decision_row.created_at.isoformat(), "decision",
+                  f"Decision recorded: {decision_row.decision}",
+                  f"Trust score {decision_row.trust_score:g}%", decision_row.id)
+    for outcome in outcomes:
+        add_event(f"outcome-{outcome.id}", outcome.received_at.isoformat(), "outcome",
+                  f"Outcome verified: {outcome.verified_decision}", outcome.verification_note, outcome.id)
+    for attribution in attributions:
+        timestamp = next((row.created_at.isoformat() for row in ledger_by_entity.get(attribution.id, [])
+                          if row.event_type == "ERROR_ATTRIBUTED"), None)
+        add_event(f"attribution-{attribution.id}", timestamp, "attribution",
+                  f"Error attributed: {attribution.category}", attribution.rationale, attribution.id)
+    for replay in replays:
+        add_event(f"replay-{replay.id}", replay.created_at.isoformat(), "replay",
+                  "Counterfactual replay recorded",
+                  "Decision changed" if replay.change_detected else "Decision unchanged", replay.id)
+    events.sort(key=lambda item: (item["occurred_at"], item["id"]))
+    return {"case_id": case_id, "events": events}
 
 @app.get("/api/v1/decisions/{decision_id}")
 def decision(decision_id: str):
@@ -588,5 +729,16 @@ def get_ledger_events(limit: int = 50, offset: int = 0):
 
 @app.get("/api/v1/dashboard/metrics")
 def metrics():
-    with SessionLocal() as db: reports = db.scalars(select(DecisionRow)).all()
-    return {"total_decisions":len(reports),"ledger":verify_ledger(),"decision_counts":{x:sum(d.decision==x for d in reports) for x in ["APPROVE","REJECT","MANUAL_REVIEW"]}}
+    with SessionLocal() as db:
+        reports = db.scalars(select(DecisionRow).order_by(DecisionRow.created_at.desc())).all()
+        outcomes = db.scalars(select(OutcomeRow)).all()
+        recent = reports[:10]
+        case_ids = {row.case_id for row in recent}
+        cases = db.scalars(select(CaseRow).where(CaseRow.id.in_(case_ids))).all() if case_ids else []
+        case_titles = {row.id: row.title for row in cases}
+        report_data = [{"id": row.id, "case_id": row.case_id, "decision": row.decision,
+                        "trust_score": row.trust_score, "report_json": row.report_json,
+                        "created_at": row.created_at.isoformat()} for row in reports]
+        outcome_data = [{"decision_id": row.decision_id, "verified_decision": row.verified_decision}
+                        for row in outcomes]
+    return build_dashboard_metrics(report_data, outcome_data, case_titles, verify_ledger())

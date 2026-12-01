@@ -31,7 +31,9 @@ type Report = {
 type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id: string};
 type Attribution = {id: string; category: string; contributors: {items: string[]; evidence: string[]}; confidence: number; rationale: string};
 type LedgerEvent = {sequence_no: number; event_type: string; entity_id: string; previous_hash: string; event_hash: string; created_at: string};
-type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number; first_invalid?: number | null} };
+type DecisionSummary = {decision_id:string;case_id:string;case_title:string;decision:Report['decision'];trust_score:number;created_at:string};
+type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number; first_invalid?: number | null}; decision_counts:Record<string,number>; trust_score_distribution:Record<string,number>; policy_violations:number; feedback:{verified_outcomes:number;matched_predictions:number;accuracy_percent:number|null}; recent_decisions:DecisionSummary[] };
+type TimelineEvent = {id:string;occurred_at:string;kind:string;label:string;details:string|null;entity_id:string|null};
 
 function App() {
   const uploadInput = React.useRef<HTMLInputElement>(null);
@@ -68,6 +70,9 @@ function App() {
   const [ledgerIntegrity, setLedgerIntegrity] = React.useState<Metrics['ledger'] | null>(null);
   const [replayClaimId, setReplayClaimId] = React.useState('');
   const [replayValue, setReplayValue] = React.useState('');
+  const [timeline, setTimeline] = React.useState<TimelineEvent[]>([]);
+  const [graphNodeFilter, setGraphNodeFilter] = React.useState('all');
+  const [graphRelationFilter, setGraphRelationFilter] = React.useState('all');
 
   async function refreshStatus() {
     try {
@@ -102,14 +107,20 @@ function App() {
       Case:0, Document:1, EvidenceSource:1, Chunk:2, Claim:3, Entity:4,
       Policy:4, PolicyCheck:5, Decision:6, Audit:7, Outcome:8, Attribution:8, Replay:9,
     };
-    const nodes: Node[] = raw.nodes.map((item: {id:string;type:string;label:string;text?:string;note?:string;rationale?:string;explanation?:string;findings?:string[];reasons?:string[]}) => {
+    const nodeColors: Record<string,string> = {Case:'#e8f3ee',Document:'#eef5ff',EvidenceSource:'#eef5ff',Chunk:'#f5f7f6',Claim:'#fff8e8',Entity:'#f1edff',Policy:'#e8f3ee',PolicyCheck:'#e8f3ee',Decision:'#e3f5eb',Audit:'#fff4e5',Outcome:'#e3f5eb',Attribution:'#ffeded',Replay:'#edf4ff',Contradiction:'#ffe8e5'};
+    const nodes: Node[] = raw.nodes.map((item: {id:string;type:string;label:string;status?:string;text?:string;note?:string;rationale?:string;explanation?:string;findings?:string[];reasons?:string[]}) => {
       const index = types.get(item.type) ?? 0;
       types.set(item.type, index + 1);
       const rank = ranks[item.type] ?? 4;
       const detail = item.text || item.note || item.rationale || item.explanation || item.findings?.join('\n') || item.reasons?.join('\n') || item.label;
-      return {id:item.id,position:{x:rank*240,y:index*110},data:{label:item.label,sourceText:detail},style:{width:190,border:'1px solid #b8d0c7',borderRadius:8,padding:8,fontSize:12,background:'#fff'}};
+      return {id:item.id,position:{x:rank*240,y:index*110},data:{label:item.label,sourceText:detail,nodeType:item.type,status:item.status},style:{width:190,border:'1px solid #b8d0c7',borderRadius:8,padding:8,fontSize:12,background:nodeColors[item.type] || '#fff'}};
     });
-    setGraph({nodes,edges:raw.edges.map((edge:{source:string;target:string;type:string},index:number) => ({id:`edge-${index}`,source:edge.source,target:edge.target,label:edge.type,style:{stroke:'#7b9d91'}}))});
+    setGraph({nodes,edges:raw.edges.map((edge:{source:string;target:string;type:string},index:number) => ({id:`edge-${index}`,source:edge.source,target:edge.target,label:edge.type,style:edge.type === 'CONTRADICTS' ? {stroke:'#c34235',strokeWidth:2,strokeDasharray:'6 4'} : {stroke:'#7b9d91'}}))});
+  }
+
+  async function refreshTimeline(currentCaseId: string) {
+    const response = await apiFetch(`${API}/cases/${currentCaseId}/timeline`);
+    if (response.ok) setTimeline((await response.json()).events);
   }
 
   function showLedger() {
@@ -206,6 +217,7 @@ function App() {
         setAttributionContributor('');
       }
       await refreshGraph(currentCase.id);
+      await refreshTimeline(currentCase.id);
       setFiles([]);
       if (uploadInput.current) uploadInput.current.value = '';
       setPaymentVendor('');
@@ -234,7 +246,7 @@ function App() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Could not record verified outcome');
       setOutcomeMatches(data.matches_prediction);
-      if (caseId) await refreshGraph(caseId);
+      if (caseId) { await refreshGraph(caseId); await refreshTimeline(caseId); }
       setNotice(`Verified outcome recorded. ${data.matches_prediction ? 'It matches' : 'It differs from'} the recorded decision.`);
       await refreshStatus();
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not record feedback.'); }
@@ -255,7 +267,7 @@ function App() {
       setAttributionRationale('');
       const saved = await apiFetch(`${API}/decisions/${report.decision_id}/attribution`);
       if (saved.ok) setAttributions(await saved.json());
-      if (caseId) await refreshGraph(caseId);
+      if (caseId) { await refreshGraph(caseId); await refreshTimeline(caseId); }
       setNotice(data.reliability_updated ? 'Attribution recorded and source reliability updated.' : 'Attribution recorded. Source reliability was not changed.');
       await refreshStatus();
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not record error attribution.'); }
@@ -272,14 +284,56 @@ function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Could not run replay');
-      if (caseId) await refreshGraph(caseId);
+      if (caseId) { await refreshGraph(caseId); await refreshTimeline(caseId); }
       setNotice(`Replay result: ${data.decision}. ${data.replay.change_detected ? 'The decision changed.' : 'The decision stayed the same.'}`);
       await refreshStatus();
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not run replay.'); }
     finally { setBusy(false); }
   }
 
+  async function openDecision(summary: DecisionSummary) {
+    setBusy(true);
+    try {
+      const response = await apiFetch(`${API}/decisions/${summary.decision_id}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not load decision');
+      setReport(data);
+      setCaseId(data.case_id);
+      setTitle(summary.case_title);
+      setOutcomeMatches(null);
+      setAttributions([]);
+      const [evidenceResponse, feedbackResponse, attributionResponse] = await Promise.all([
+        apiFetch(`${API}/cases/${data.case_id}/evidence`),
+        apiFetch(`${API}/decisions/${summary.decision_id}/feedback`),
+        apiFetch(`${API}/decisions/${summary.decision_id}/attribution`),
+      ]);
+      if (evidenceResponse.ok) setClaims((await evidenceResponse.json()).claims);
+      if (feedbackResponse.ok) {
+        const feedback = await feedbackResponse.json();
+        if (feedback) {
+          setOutcomeMatches(feedback.matches_prediction);
+          setVerifiedDecision(feedback.verified_decision);
+        }
+      }
+      if (attributionResponse.ok) setAttributions(await attributionResponse.json());
+      await Promise.all([refreshGraph(data.case_id), refreshTimeline(data.case_id)]);
+      setNotice(`Loaded ${summary.case_title}.`);
+      document.getElementById('new-decision')?.scrollIntoView({behavior:'smooth'});
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not load decision.'); }
+    finally { setBusy(false); }
+  }
+
   const pending = report?.documents?.filter(d => d.extraction_status !== 'complete').length ?? 0;
+  const graphNodeTypes = [...new Set(graph?.nodes.map(node => String(node.data.nodeType ?? 'Unknown')) ?? [])].sort();
+  const graphRelations = [...new Set(graph?.edges.map(edge => String(edge.label)) ?? [])].sort();
+  const graphStatuses = [...new Set(graph?.nodes.map(node => String(node.data.status ?? '')).filter(Boolean) ?? [])].sort();
+  const visibleGraphNodes = graph?.nodes.filter(node => graphNodeFilter === 'all'
+    || graphNodeFilter.startsWith('status:') && node.data.status === graphNodeFilter.slice(7)
+    || node.data.nodeType === graphNodeFilter) ?? [];
+  const visibleGraphNodeIds = new Set(visibleGraphNodes.map(node => node.id));
+  const visibleGraphEdges = graph?.edges.filter(edge =>
+    (graphRelationFilter === 'all' || edge.label === graphRelationFilter)
+    && visibleGraphNodeIds.has(edge.source) && visibleGraphNodeIds.has(edge.target)) ?? [];
   if (!session) return <main className="auth-shell"><form className="auth-card" onSubmit={signIn}>
     <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
     <h1>Workspace sign in</h1><p>Enter the local demo password to open this review workspace.</p>
@@ -301,6 +355,14 @@ function App() {
         <article><small>TRUST SCORE</small><strong>{report ? `${report.trust_score}%` : '—'}</strong><span>Heuristic, not probability</span></article>
         <article><small>LEDGER INTEGRITY</small><strong className="green">{metrics ? (metrics.ledger.valid ? 'Verified' : 'Invalid') : 'Unavailable'}</strong><span>{metrics?.ledger.checked_events ?? 0} events checked</span></article>
       </div>
+      {metrics && <>
+        <div className="dashboard-insights">
+          <article className="panel"><small>DECISION OUTCOMES</small><h2>Workspace results</h2>{Object.entries(metrics.decision_counts).map(([name,count]) => <div className="metric-row" key={name}><span>{name.replaceAll('_',' ')}</span><strong>{count}</strong><i className={name} style={{width:`${metrics.total_decisions ? Math.max(3, count / metrics.total_decisions * 100) : 0}%`}}/></div>)}</article>
+          <article className="panel"><small>TRUST DISTRIBUTION</small><h2>Decision scores</h2>{Object.entries(metrics.trust_score_distribution).map(([name,count]) => <div className="metric-row" key={name}><span>{name.replaceAll('_',' ')}</span><strong>{count}</strong><i style={{width:`${metrics.total_decisions ? Math.max(count ? 3 : 0, count / metrics.total_decisions * 100) : 0}%`}}/></div>)}</article>
+          <article className="panel"><small>CONTROL SIGNALS</small><h2>Review quality</h2><div className="signal-number">{metrics.policy_violations}</div><span>Configured policy violations</span><div className="signal-number">{metrics.feedback.accuracy_percent === null ? '—' : `${metrics.feedback.accuracy_percent}%`}</div><span>Verified outcome match · {metrics.feedback.verified_outcomes} outcomes</span></article>
+        </div>
+        <article className="panel recent-decisions"><div className="panelhead"><div><small>WORKSPACE HISTORY</small><h2>Recent decisions</h2></div></div>{metrics.recent_decisions.length ? <div className="recent-list">{metrics.recent_decisions.map(item => <button className="recent-item" key={item.decision_id} type="button" disabled={busy} onClick={() => void openDecision(item)}><span><strong>{item.case_title}</strong><small>{new Date(item.created_at).toLocaleString()}</small></span><span className={`decision ${item.decision}`}>{item.decision.replace('_',' ')}</span><span>{item.trust_score}%</span></button>)}</div> : <p className="muted">No decisions have been recorded yet.</p>}</article>
+      </>}
       <div className="grid">
         <article className="panel" id="new-decision">
           <div className="panelhead"><div><small>START A REVIEW</small><h2>New decision</h2></div><FilePlus2/></div>
@@ -337,7 +399,8 @@ function App() {
         {outcomeMatches === false && <section className="attribution-workspace"><h3>Error attribution</h3><p className="hint">Link the decision error to cited evidence. Source reliability changes only for high-confidence source attributions.</p><form onSubmit={submitAttribution} className="attribution-form"><label>Failure category<select value={attributionCategory} onChange={event => setAttributionCategory(event.target.value)}><option value="SOURCE">Source reliability</option><option value="EXTRACTION">Extraction</option><option value="RETRIEVAL">Retrieval</option><option value="CONTRADICTION">Contradiction</option><option value="POLICY">Policy</option><option value="DECISION">Decision logic</option><option value="CALIBRATION">Calibration</option></select></label><label>Contributing claim<select required value={attributionContributor} onChange={event => setAttributionContributor(event.target.value)}><option value="">Select cited evidence</option>{claims.map(claim => <option key={claim.claim_id} value={claim.evidence_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Attribution confidence <span className="confidence-value">{Math.round(attributionConfidence * 100)}%</span><input type="range" min="0" max="1" step="0.05" value={attributionConfidence} onChange={event => setAttributionConfidence(Number(event.target.value))}/></label><label>Reason<textarea required minLength={1} maxLength={4000} value={attributionRationale} onChange={event => setAttributionRationale(event.target.value)} placeholder="Explain how the cited evidence contributed to the incorrect decision."/></label><button disabled={busy || !attributionContributor || !attributionRationale.trim()}>Save attribution</button></form>{attributions.length > 0 && <div className="attribution-list"><strong>Recorded attributions</strong>{attributions.map(item => <div key={item.id}><span>{item.category} · {Math.round(item.confidence * 100)}%</span><span>{item.contributors.items.join(', ')}</span><p>{item.rationale}</p></div>)}</div>}</section>}
         {notice && <p className="notice" role="status">{notice}</p>}
       </article>}
-      {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a chunk or claim to inspect its source text.</p><div className="graph-canvas"><ReactFlow nodes={graph.nodes} edges={graph.edges} fitView onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
+      {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a node to inspect its source, policy finding, or audit detail.</p><div className="graph-tools"><label>Node type or status<select value={graphNodeFilter} onChange={event => setGraphNodeFilter(event.target.value)}><option value="all">All nodes</option>{graphNodeTypes.map(type => <option key={type} value={type}>{type}</option>)}{graphStatuses.map(status => <option key={`status-${status}`} value={`status:${status}`}>Status · {status}</option>)}</select></label><label>Relationship<select value={graphRelationFilter} onChange={event => setGraphRelationFilter(event.target.value)}><option value="all">All relationships</option>{graphRelations.map(relation => <option key={relation}>{relation}</option>)}</select></label></div><div className="graph-legend">{graphNodeTypes.map(type => <span key={type} className={`legend-${type.toLowerCase()}`}>{type}</span>)}<span className="legend-contradiction">Dashed red edge · contradiction</span></div><div className="graph-canvas"><ReactFlow nodes={visibleGraphNodes} edges={visibleGraphEdges} fitView onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
+      {timeline.length > 0 && <article className="panel timeline-panel"><div className="panelhead"><div><small>AUDIT TIMELINE</small><h2>Case activity</h2></div></div><ol className="timeline-list">{timeline.map(event => <li key={event.id} className={`timeline-${event.kind}`}><time>{new Date(event.occurred_at).toLocaleString()}</time><strong>{event.label}</strong>{event.details && <span>{event.details}</span>}</li>)}</ol></article>}
       <footer>Prototype · rules are deterministic · uploaded documents are treated as evidence only {caseId && <span>· Case {caseId.slice(0, 8)}</span>}</footer>
       </> : <article className="panel ledger-panel"><div className="panelhead"><div><small>CHAIN INTEGRITY</small><h2>{ledgerIntegrity ? `${ledgerIntegrity.checked_events} events checked` : 'Checking ledger'}</h2></div><span className={`ledger-status ${ledgerIntegrity?.valid ? 'verified' : 'invalid'}`}>{ledgerIntegrity ? (ledgerIntegrity.valid ? 'Verified' : 'Invalid') : 'Loading'}</span></div>{ledgerIntegrity && !ledgerIntegrity.valid && <p className="ledger-warning">Ledger verification failed at event {ledgerIntegrity.first_invalid ?? 'unknown'}.</p>}{notice && <p className="notice" role="status">{notice}</p>}{ledgerEvents.length ? <div className="ledger-list">{ledgerEvents.map(event => <article key={event.sequence_no}><div className="ledger-event-heading"><strong>#{event.sequence_no} · {event.event_type.replaceAll('_', ' ')}</strong><time>{new Date(event.created_at).toLocaleString()}</time></div><dl><dt>Record</dt><dd>{event.entity_id}</dd><dt>Previous hash</dt><dd className="hash">{event.previous_hash}</dd><dt>Event hash</dt><dd className="hash">{event.event_hash}</dd></dl></article>)}</div> : <p className="muted">No ledger events are recorded yet.</p>}{ledgerEvents.length < ledgerTotal && <button className="load-older" type="button" onClick={() => void loadLedgerPage(ledgerEvents.length, true)}>Load older events</button>}</article>}
     </section>

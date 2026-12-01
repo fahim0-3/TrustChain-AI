@@ -31,6 +31,9 @@ class DecisionWorkflowTests(unittest.TestCase):
              patch("app.decision_workflow.repositories.source_reliability", return_value={}):
             state = run_decision("case-1", BUNDLE)
         self.assertEqual(state["stages"], ["load_evidence", "validate", "propose", "independent_audit", "calculate_score", "decision_gate"])
+        self.assertEqual([item["stage"] for item in state["stage_timings"]], state["stages"])
+        self.assertTrue(all(item["status"] == "completed" and item["duration_ms"] >= 0
+                            for item in state["stage_timings"]))
         save_contradictions.assert_called_once()
         save_checks.assert_called_once()
         return state

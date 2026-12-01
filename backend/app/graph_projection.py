@@ -88,6 +88,7 @@ def build_case_graph(case: dict[str, Any], chunks: list[dict[str, Any]],
         decisions_by_id[decision_id] = item
         add_node(decision_id, "Decision", f"{item['decision']} · {item.get('trust_score', 0):g}%",
                  decision=item["decision"], trust_score=item.get("trust_score"),
+                 status=item["decision"],
                  proposed_decision=report.get("proposed_decision"),
                  reasons=report.get("reasons", []))
         add_edge(case["id"], decision_id, "HAS_DECISION")
@@ -96,11 +97,24 @@ def build_case_graph(case: dict[str, Any], chunks: list[dict[str, Any]],
         for check in report.get("policy_checks", []):
             check_id = f"check-{decision_id}-{check['policy']}"
             add_node(check_id, "PolicyCheck", f"{check['policy']}: {check['status']}",
-                     action=check.get("action"), explanation=check.get("explanation"))
+                     status=check["status"], action=check.get("action"), explanation=check.get("explanation"))
             add_edge(decision_id, check_id, "HAS_CHECK")
             add_edge(check_id, policy_ids.get(check["policy"]), "CHECKS")
             for evidence_id in check.get("evidence_ids", []):
                 add_edge(check_id, source_nodes.get(evidence_id), "USES_EVIDENCE")
+        for index, finding in enumerate(report.get("contradictions", [])):
+            finding_id = f"contradiction-{decision_id}-{index}"
+            add_node(finding_id, "Contradiction",
+                     f"{finding.get('type', 'CONFLICT')} · {finding.get('severity', 'review')}",
+                     status=finding.get("status", "open"), rationale=finding.get("rationale"),
+                     score=finding.get("score"), related_case_id=finding.get("related_case_id"))
+            add_edge(decision_id, finding_id, "HAS_FINDING")
+            first_claim = finding.get("claim_a_id")
+            second_claim = finding.get("claim_b_id")
+            add_edge(finding_id, first_claim, "INVOLVES")
+            add_edge(finding_id, second_claim, "INVOLVES")
+            if second_claim:
+                add_edge(first_claim, second_claim, "CONTRADICTS", severity=finding.get("severity", "medium"))
 
     for audit in audits:
         audit_id = f"audit-{audit['id']}"
@@ -113,6 +127,7 @@ def build_case_graph(case: dict[str, Any], chunks: list[dict[str, Any]],
     for outcome in outcomes:
         outcome_id = f"outcome-{outcome['id']}"
         add_node(outcome_id, "Outcome", f"Verified: {outcome['verified_decision']}",
+                 status="VERIFIED",
                  verified_by=outcome.get("verified_by"), note=outcome.get("verification_note"),
                  received_at=outcome.get("received_at"))
         add_edge(outcome["decision_id"], outcome_id, "VERIFIED_BY")

@@ -1,6 +1,8 @@
 """Bounded evidence-to-decision graph with independent audit and final gate."""
 from __future__ import annotations
 
+import time
+from datetime import datetime, timezone
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -12,8 +14,9 @@ from .policy_engine import evaluate
 from .policy_config import PolicyBundle
 from .decision_audit import audit_proposal, calculate_score, decision_gate
 from .proposal_provider import propose_with_provider
+from .observability import log_event
 
-WORKFLOW_VERSION = "decision-audit-v2"
+WORKFLOW_VERSION = "decision-audit-v3"
 
 
 class DecisionState(TypedDict, total=False):
@@ -30,6 +33,7 @@ class DecisionState(TypedDict, total=False):
     score_breakdown: dict[str, Any]
     final_decision: str
     reasons: list[str]
+    stage_timings: list[dict[str, Any]]
 
 
 def create_workflow(bundle: PolicyBundle):
@@ -105,13 +109,33 @@ def create_workflow(bundle: PolicyBundle):
                                               state["contradictions"], state["audit"], state["score_breakdown"])
         return {"final_decision": decision, "reasons": reasons, "stages": state["stages"] + ["decision_gate"]}
 
+    def instrument_stage(name: str, function):
+        def run(state: DecisionState) -> dict:
+            started_at = time.perf_counter()
+            started_iso = datetime.now(timezone.utc).isoformat()
+            try:
+                result = function(state)
+            except Exception as error:
+                duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
+                log_event(40, "decision.workflow.stage_failed", stage=name,
+                          case_id=state.get("case_id"), error_class=type(error).__name__,
+                          duration_ms=duration_ms)
+                raise
+            duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            timing = {"stage": name, "started_at": started_iso,
+                      "duration_ms": duration_ms, "status": "completed"}
+            log_event(20, "decision.workflow.stage_completed", stage=name,
+                      case_id=state.get("case_id"), duration_ms=duration_ms)
+            return {**result, "stage_timings": state.get("stage_timings", []) + [timing]}
+        return run
+
     graph = StateGraph(DecisionState)
-    graph.add_node("load_evidence", load_evidence)
-    graph.add_node("validate", validate)
-    graph.add_node("propose", propose)
-    graph.add_node("independent_audit", independent_audit)
-    graph.add_node("calculate_score", score)
-    graph.add_node("decision_gate", gate)
+    graph.add_node("load_evidence", instrument_stage("load_evidence", load_evidence))
+    graph.add_node("validate", instrument_stage("validate", validate))
+    graph.add_node("propose", instrument_stage("propose", propose))
+    graph.add_node("independent_audit", instrument_stage("independent_audit", independent_audit))
+    graph.add_node("calculate_score", instrument_stage("calculate_score", score))
+    graph.add_node("decision_gate", instrument_stage("decision_gate", gate))
     graph.add_edge(START, "load_evidence")
     graph.add_edge("load_evidence", "validate")
     graph.add_edge("validate", "propose")
@@ -123,4 +147,10 @@ def create_workflow(bundle: PolicyBundle):
 
 
 def run_decision(case_id: str, bundle: PolicyBundle) -> DecisionState:
-    return create_workflow(bundle).invoke({"case_id": case_id, "stages": [], "errors": []}, config={"recursion_limit": 12})
+    started_at = time.perf_counter()
+    state = create_workflow(bundle).invoke({"case_id": case_id, "stages": [], "errors": [], "stage_timings": []}, config={"recursion_limit": 12})
+    log_event(20, "decision.workflow.completed", case_id=case_id,
+              decision=state.get("final_decision"),
+              duration_ms=round((time.perf_counter() - started_at) * 1000, 2),
+              stage_count=len(state.get("stage_timings", [])))
+    return state

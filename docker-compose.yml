@@ -9,6 +9,7 @@ services:
       APP_DEMO_PASSWORD: ${APP_DEMO_PASSWORD:-local-demo-change-me}
       APP_SECRET: ${APP_SECRET:-local-only-change-this-secret-before-deployment}
       RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-120}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OBJECT_STORAGE_BACKEND: ${OBJECT_STORAGE_BACKEND:-local}
       OBJECT_STORAGE_ENDPOINT: ${OBJECT_STORAGE_ENDPOINT:-http://minio:9000}
       OBJECT_STORAGE_BUCKET: ${OBJECT_STORAGE_BUCKET:-trustchain-evidence}

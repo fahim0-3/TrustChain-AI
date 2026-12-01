@@ -22,6 +22,9 @@ class CaseGraphProjectionTests(unittest.TestCase):
             {"id": "decision-1", "decision": "MANUAL_REVIEW", "trust_score": 70,
              "report_json": {"proposed_decision": "MANUAL_REVIEW", "evidence_used": ["doc-1", "source-1"],
                              "reasons": ["Need review"],
+                             "contradictions": [{"type": "NUMERIC", "severity": "high", "status": "open",
+                                                 "claim_a_id": "claim-1", "claim_b_id": "claim-2",
+                                                 "rationale": "Invoice and payment totals differ."}],
                              "policy_checks": [{"policy": "core", "status": "PENDING", "action": "MANUAL_REVIEW",
                                                 "explanation": "Missing fields", "evidence_ids": ["doc-1"]}]}},
             {"id": "decision-2", "decision": "APPROVE", "trust_score": 91,
@@ -55,6 +58,7 @@ class CaseGraphProjectionTests(unittest.TestCase):
         self.assertTrue(all(edge["source"] in node_ids and edge["target"] in node_ids for edge in graph["edges"]))
         self.assertTrue({"Decision", "PolicyCheck", "Audit", "Outcome", "Attribution", "Replay", "EvidenceSource"}
                         <= {node["type"] for node in graph["nodes"]})
+        self.assertIn("Contradiction", {node["type"] for node in graph["nodes"]})
         self.assertIn(("case-1", "decision-1", "HAS_DECISION"), edges)
         self.assertIn(("decision-1", "audit-audit-1", "HAS_AUDIT"), edges)
         self.assertIn(("decision-1", "outcome-outcome-1", "VERIFIED_BY"), edges)
@@ -62,6 +66,7 @@ class CaseGraphProjectionTests(unittest.TestCase):
         self.assertIn(("decision-1", "replay-replay-1", "HAS_REPLAY"), edges)
         self.assertIn(("replay-replay-1", "decision-2", "PRODUCED"), edges)
         self.assertIn(("replay-replay-1", "claim-1", "OVERRIDES"), edges)
+        self.assertIn(("claim-1", "claim-2", "CONTRADICTS"), edges)
 
 
 if __name__ == "__main__":
