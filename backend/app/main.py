@@ -366,16 +366,24 @@ def submit_feedback(decision_id: str, body: FeedbackRequest):
         }
         repositories.save_outcome(db, outcome)
         matches = body.verified_decision == row.decision
+        reliability_updated = False
+        if matches and body.evidence:
+            repositories.update_source_reliability(
+                db, list(dict.fromkeys(body.evidence)), is_failure=False,
+                reason=f"Source contribution verified by outcome for decision {decision_id}")
+            reliability_updated = True
         ledger_add("OUTCOME_VERIFIED", outcome_id, {
             "decision_id": decision_id,
             "verified_decision": body.verified_decision,
             "matches_prediction": matches,
             "evidence": body.evidence,
+            "reliability_updated": reliability_updated,
         }, db)
     return {"outcome_id": outcome_id, "decision_id": decision_id,
             "verified_decision": body.verified_decision, "predicted_decision": row.decision,
             "matches_prediction": matches,
-            "learning_status": "recorded; attribution is required before reliability updates"}
+            "reliability_updated": reliability_updated,
+            "learning_status": "verified cited sources increased reliability" if reliability_updated else "recorded; cite supporting evidence to update reliability"}
 
 @app.get("/api/v1/decisions/{decision_id}/feedback")
 def get_feedback(decision_id: str):
