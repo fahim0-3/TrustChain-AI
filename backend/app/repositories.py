@@ -2,7 +2,7 @@ import json
 import uuid
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation, Audit, SourceReliability, Outcome
+from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation, Audit, SourceReliability, Outcome, Attribution
 
 
 def source_reliability(db: Session, source_ids: set[str]) -> dict[str, float]:
@@ -35,6 +35,35 @@ def save_outcome(db: Session, data: dict) -> None:
     db.add(Outcome(id=data["id"], decision_id=data["decision_id"],
                    verified_decision=data["verified_decision"], verified_by=data["verified_by"],
                    verification_note=data["verification_note"], evidence_json=data["evidence"]))
+    db.commit()
+
+
+def save_attribution(db: Session, decision_id: str, data: dict) -> str:
+    attribution_id = str(uuid.uuid4())
+    db.add(Attribution(id=attribution_id, decision_id=decision_id, category=data["category"],
+                       contributors_json={"items": data["contributors"], "evidence": data["evidence"]},
+                       confidence=data["confidence"], rationale=data["rationale"]))
+    db.commit()
+    return attribution_id
+
+
+def load_attribution(db: Session, decision_id: str) -> list[dict]:
+    rows = db.scalars(select(Attribution).where(Attribution.decision_id == decision_id).order_by(Attribution.id)).all()
+    return [{"id": row.id, "category": row.category, "contributors": row.contributors_json,
+             "confidence": row.confidence, "rationale": row.rationale} for row in rows]
+
+
+def update_source_reliability(db: Session, source_keys: list[str], is_failure: bool, reason: str) -> None:
+    for source_key in source_keys:
+        row = db.scalar(select(SourceReliability).where(SourceReliability.source_key == source_key))
+        if row is None:
+            row = SourceReliability(id=str(uuid.uuid4()), source_key=source_key, alpha=9.0, beta=1.0)
+            db.add(row)
+        if is_failure:
+            row.beta += 1
+        else:
+            row.alpha += 1
+        row.last_update_reason = reason
     db.commit()
 
 def save_policy_checks(db: Session, case_id: str, bundle, checks: list[dict]) -> None:

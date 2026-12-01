@@ -52,6 +52,14 @@ class FeedbackRequest(BaseModel):
     evidence: list[str] = Field(default_factory=list)
 
 
+class AttributionRequest(BaseModel):
+    category: Literal["EXTRACTION", "RETRIEVAL", "SOURCE", "CONTRADICTION", "POLICY", "DECISION", "CALIBRATION"]
+    contributors: list[str] = Field(min_length=1, max_length=20)
+    confidence: float = Field(ge=0, le=1)
+    rationale: str = Field(min_length=1, max_length=4000)
+    evidence: list[str] = Field(min_length=1, max_length=30)
+
+
 class ClaimOverride(BaseModel):
     claim_id: str
     normalized_value_json: dict[str, Any]

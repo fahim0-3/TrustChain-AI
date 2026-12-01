@@ -20,6 +20,8 @@ Phase 1 is complete as the foundation baseline: React/Vite with Tailwind and the
 
 `POST /api/v1/decisions/{id}/feedback` records a single verified outcome, compares it with the recorded prediction, and appends an outcome event to the audit ledger. Feedback can cite only evidence already used by the decision. `GET /api/v1/decisions/{id}/feedback` returns the saved outcome. Reliability changes are intentionally deferred until attribution identifies a responsible source.
 
+For an incorrect verified outcome, `POST /api/v1/decisions/{id}/attribution` records an evidence-linked failure category and contributors. Source reliability changes only for `SOURCE` attributions with confidence at least 0.8, where each contributor is a claim source explicitly cited by the verified feedback. The Bayesian prior is alpha=9, beta=1; an attributed source failure increments beta once. `GET /api/v1/decisions/{id}/attribution` returns the saved attributions. This is an explicit reviewer attribution step; the system does not infer source blame from a decision mismatch alone.
+
 No benchmark values are reported until measured against a frozen dataset.
 
 ## Phase 2 progress

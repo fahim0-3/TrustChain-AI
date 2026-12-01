@@ -22,7 +22,7 @@ from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
 from .decision_workflow import run_decision, WORKFLOW_VERSION
-from .contracts import FeedbackRequest
+from .contracts import FeedbackRequest, AttributionRequest
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -298,6 +298,50 @@ def get_feedback(decision_id: str):
         if db.get(DecisionRow, decision_id) is None:
             raise HTTPException(404, "Decision not found")
         return repositories.load_outcome(db, decision_id)
+
+@app.post("/api/v1/decisions/{decision_id}/attribution")
+def attribute_outcome(decision_id: str, body: AttributionRequest):
+    with SessionLocal() as db:
+        row = db.get(DecisionRow, decision_id)
+        if row is None:
+            raise HTTPException(404, "Decision not found")
+        outcome = repositories.load_outcome(db, decision_id)
+        if outcome is None:
+            raise HTTPException(409, "Record a verified outcome before attribution")
+        if outcome["matches_prediction"]:
+            raise HTTPException(409, "Attribution is only available for an incorrect predicted decision")
+        used_evidence = set(row.report_json.get("evidence_used", []))
+        feedback_evidence = set(outcome["evidence"])
+        if any(evidence_id not in used_evidence for evidence_id in body.evidence):
+            raise HTTPException(422, "Attribution evidence must cite evidence used by the decision")
+        source_claim_ids = {claim["evidence_id"] for claim in repositories.load_case(db, row.case_id)["claims"]}
+        if body.category == "SOURCE":
+            if not set(body.contributors) <= source_claim_ids or not set(body.contributors) <= feedback_evidence:
+                raise HTTPException(422, "Source reliability changes require contributor IDs cited by verified feedback")
+        attribution = {"category": body.category, "contributors": body.contributors,
+                       "confidence": body.confidence, "rationale": body.rationale.strip(),
+                       "evidence": body.evidence}
+        attribution_id = repositories.save_attribution(db, decision_id, attribution)
+        reliability_updated = False
+        if body.category == "SOURCE" and body.confidence >= 0.8:
+            repositories.update_source_reliability(db, body.contributors, is_failure=True,
+                                                   reason=f"Verified source failure attributed in decision {decision_id}")
+            reliability_updated = True
+        ledger_add("ERROR_ATTRIBUTED", attribution_id, {
+            "decision_id": decision_id, "category": body.category,
+            "contributors": body.contributors, "confidence": body.confidence,
+            "evidence": body.evidence, "reliability_updated": reliability_updated,
+        }, db)
+    return {"attribution_id": attribution_id, "decision_id": decision_id,
+            **attribution, "reliability_updated": reliability_updated}
+
+@app.get("/api/v1/decisions/{decision_id}/attribution")
+def get_attribution(decision_id: str):
+    with SessionLocal() as db:
+        row = db.get(DecisionRow, decision_id)
+        if row is None:
+            raise HTTPException(404, "Decision not found")
+        return repositories.load_attribution(db, decision_id)
 
 @app.get("/api/v1/ledger/verify")
 def verify_ledger():
