@@ -19,3 +19,7 @@ Phase 1 is complete as the foundation baseline: React/Vite with Tailwind and the
 `POST /api/v1/cases`, `POST /api/v1/cases/{id}/documents`, `POST /api/v1/cases/{id}/structured-evidence`, `POST /api/v1/cases/{id}/analyze`, `GET /api/v1/cases/{id}/evidence`, `GET /api/v1/cases/{id}/graph`, `GET /api/v1/decisions/{id}/export`, `GET /api/v1/ledger/verify`, and `GET /api/v1/dashboard/metrics`.
 
 No benchmark values are reported until measured against a frozen dataset.
+
+## Phase 2 progress
+
+Phase 2 ingests text, CSV, JSON, text-based PDFs, scanned PDF pages, PNG, and JPEG. Tesseract handles pages without selectable text; unreadable files stay in review. New uploads are split into overlapping page chunks with character offsets and 384-dimensional MiniLM embeddings, stored with PostgreSQL full-text indexes. `GET /api/v1/cases/{id}/retrieve?q=office` combines case-scoped lexical and pgvector cosine candidates with reciprocal-rank fusion; it also returns matching policy rules. If the embedding model is unavailable, the response explicitly reports lexical mode. `GET /api/v1/cases/{id}/evidence` includes chunks and entities; the graph endpoint and UI show documents, chunks, claims, vendor/invoice entities, and configured policies. Older uploads made before this phase have no persisted chunks or vectors and must be uploaded again for retrieval.

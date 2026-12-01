@@ -9,8 +9,10 @@ services:
       OBJECT_STORAGE_BUCKET: ${OBJECT_STORAGE_BUCKET:-trustchain-evidence}
       OBJECT_STORAGE_ACCESS_KEY: ${OBJECT_STORAGE_ACCESS_KEY:-trustchain}
       OBJECT_STORAGE_SECRET_KEY: ${OBJECT_STORAGE_SECRET_KEY:-trustchain-dev-only}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+      EMBEDDINGS_ENABLED: ${EMBEDDINGS_ENABLED:-true}
     ports: ["8001:8000"]
-    volumes: ["uploads:/app/.data"]
+    volumes: ["uploads:/app/.data", "model_cache:/root/.cache/huggingface"]
     depends_on:
       postgres: { condition: service_healthy }
   frontend:
@@ -46,3 +48,4 @@ volumes:
   postgres_data:
   uploads:
   minio_data:
+  model_cache:

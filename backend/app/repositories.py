@@ -1,8 +1,34 @@
 import json
 import uuid
-from sqlalchemy import select, func
+from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from .models import Case, Claim, Decision, Document, LedgerEvent
+from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, LedgerEvent
+
+def save_chunks(db: Session, document_id: str, chunks: list[dict], embeddings: list[list[float]] | None = None):
+    for index, chunk in enumerate(chunks):
+        row = DocumentChunk(id=str(uuid.uuid4()), document_id=document_id, embedding=embeddings[index] if embeddings else None, **chunk)
+        db.add(row)
+        db.flush()
+        db.execute(text("UPDATE document_chunks SET lexical_tsv = to_tsvector('english', text) WHERE id = :id"), {"id": row.id})
+    db.commit()
+
+def load_chunks(db: Session, case_id: str) -> list[dict]:
+    rows = db.scalars(select(DocumentChunk).join(Document, DocumentChunk.document_id == Document.id).where(Document.case_id == case_id).order_by(DocumentChunk.document_id, DocumentChunk.page_number, DocumentChunk.char_start)).all()
+    return [{"id": c.id, "document_id": c.document_id, "page_number": c.page_number, "char_start": c.char_start, "char_end": c.char_end, "text": c.text, "extraction_confidence": c.extraction_confidence} for c in rows]
+
+def lexical_retrieve(db: Session, case_id: str, query: str, limit: int = 8) -> list[dict]:
+    statement = text("""SELECT c.id, c.document_id, c.page_number, c.char_start, c.char_end, c.text,
+        ts_rank_cd(c.lexical_tsv, plainto_tsquery('english', :query)) AS score
+        FROM document_chunks c JOIN documents d ON d.id = c.document_id
+        WHERE d.case_id = :case_id AND c.lexical_tsv @@ plainto_tsquery('english', :query)
+        ORDER BY score DESC, c.id LIMIT :limit""")
+    rows = db.execute(statement, {"case_id": case_id, "query": query, "limit": limit}).mappings().all()
+    return [dict(row) for row in rows]
+
+def semantic_retrieve(db: Session, case_id: str, embedding: list[float], limit: int = 8) -> list[dict]:
+    distance = DocumentChunk.embedding.cosine_distance(embedding)
+    rows = db.execute(select(DocumentChunk, distance.label("distance")).join(Document, DocumentChunk.document_id == Document.id).where(Document.case_id == case_id, DocumentChunk.embedding.is_not(None)).order_by(distance).limit(limit)).all()
+    return [{"id": row.id, "document_id": row.document_id, "page_number": row.page_number, "char_start": row.char_start, "char_end": row.char_end, "text": row.text, "score": 1 - float(distance_value)} for row, distance_value in rows]
 
 def save_case(db: Session, data: dict) -> Case:
     row = Case(id=data["id"], title=data["title"], claim_type=data["claim_type"])
@@ -15,16 +41,25 @@ def save_document(db: Session, case_id: str, data: dict):
     db.add(Document(id=data["id"], case_id=case_id, filename=data["filename"], mime_type=data["mime_type"], storage_key=data["storage_key"], sha256=data["sha256"], page_count=data.get("page_count"), extraction_status=data["extraction_status"], metadata_json={"size":data["size"]})); db.commit()
 
 def save_claims(db: Session, case_id: str, claims: list[dict]):
+    entity_types = {"vendor": "VENDOR", "invoice_id": "INVOICE"}
     for c in claims:
         db.add(Claim(id=str(uuid.uuid4()), case_id=case_id, document_id=c.get("document_id"), field_name=c["field_name"], normalized_value_json={"value":c["value"]}, raw_text=str(c.get("text_span", "")), source_locator_json={"page":c.get("page"), "char_start":c.get("char_start"), "char_end":c.get("char_end"), "evidence_id":c["evidence_id"]}, extraction_confidence=c["extraction_confidence"], verification_status="unverified"))
+        if c["field_name"] in entity_types and isinstance(c["value"], str):
+            existing = db.scalar(select(Entity).where(Entity.case_id == case_id, Entity.entity_type == entity_types[c["field_name"]], Entity.canonical_name == c["value"]))
+            if existing is None:
+                db.add(Entity(id=str(uuid.uuid4()), case_id=case_id, entity_type=entity_types[c["field_name"]], canonical_name=c["value"], external_id=c["value"] if c["field_name"] == "invoice_id" else None, metadata_json={}))
+                db.flush()
     db.commit()
+
+def load_entities(db: Session, case_id: str) -> list[dict]:
+    return [{"id": e.id, "entity_type": e.entity_type, "canonical_name": e.canonical_name, "external_id": e.external_id} for e in db.scalars(select(Entity).where(Entity.case_id == case_id)).all()]
 
 def load_case(db: Session, case_id: str) -> dict | None:
     row = db.get(Case, case_id)
     if row is None: return None
     docs = db.scalars(select(Document).where(Document.case_id == case_id)).all()
     claims = db.scalars(select(Claim).where(Claim.case_id == case_id)).all()
-    return {"id":row.id,"title":row.title,"claim_type":row.claim_type,"created_at":row.created_at.isoformat(),"documents":[{"id":d.id,"filename":d.filename,"mime_type":d.mime_type,"sha256":d.sha256,"size":d.metadata_json.get("size",0),"extraction_status":d.extraction_status} for d in docs],"claims":[{"evidence_id":c.source_locator_json.get("evidence_id", c.id),"field_name":c.field_name,"value":c.normalized_value_json.get("value"),"document_id":c.document_id,"page":c.source_locator_json.get("page"),"text_span":c.raw_text,"extraction_confidence":c.extraction_confidence,"entity_key":"persisted"} for c in claims]}
+    return {"id":row.id,"title":row.title,"claim_type":row.claim_type,"created_at":row.created_at.isoformat(),"documents":[{"id":d.id,"filename":d.filename,"mime_type":d.mime_type,"sha256":d.sha256,"size":d.metadata_json.get("size",0),"extraction_status":d.extraction_status} for d in docs],"claims":[{"claim_id":c.id,"evidence_id":c.source_locator_json.get("evidence_id", c.id),"field_name":c.field_name,"value":c.normalized_value_json.get("value"),"document_id":c.document_id,"page":c.source_locator_json.get("page"),"char_start":c.source_locator_json.get("char_start"),"char_end":c.source_locator_json.get("char_end"),"text_span":c.raw_text,"extraction_confidence":c.extraction_confidence,"entity_key":"persisted"} for c in claims]}
 
 def save_decision(db: Session, report: dict):
     db.add(Decision(id=report["decision_id"], case_id=report["case_id"], decision=report["decision"], report_json=report, trust_score=report["trust_score"])); db.commit()

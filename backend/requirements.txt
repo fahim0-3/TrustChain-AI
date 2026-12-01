@@ -8,3 +8,7 @@ alembic==1.16.1
 PyMuPDF==1.25.5
 pgvector==0.4.1
 boto3==1.38.36
+fastembed==0.7.3
+networkx==3.5
+pytesseract==0.3.13
+Pillow==11.3.0

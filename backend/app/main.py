@@ -18,6 +18,12 @@ from sqlalchemy import select
 from .document_text import extract_pages, DocumentParsingError
 from .policy_config import load_bundle
 from .storage import get_storage
+from .chunking import chunk_pages
+from .embeddings import embed_texts
+from .retrieval import fuse
+import numpy as np
+from starlette.concurrency import run_in_threadpool
+import networkx as nx
 
 app = FastAPI(title="TrustChain AI", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["*"])
@@ -48,6 +54,10 @@ def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str,
     claims = []
     # A leading digit is required: a comma after "amount" is not a number.
     patterns["amount"] = r"(?:total|amount|claim|paid|payment)\s*[:=]?\s*(?:INR|₹|Rs\.?|USD|\$)?\s*(\d[\d,]*(?:\.\d{1,2})?)"
+    # Match a complete, labelled invoice ID; do not match "Inv" inside "Invoice".
+    patterns["invoice_id"] = r"\b(?:invoice|inv)(?:\s*(?:id|no|number|#))?\s*[:#=]\s*([A-Z0-9-]{3,})"
+    patterns["payment_status"] = r"\bpayment\s+status\s*[:=]\s*(paid|unpaid|pending)\b"
+    patterns["manager_approval"] = r"\bmanager\s+approval\s*[:=]\s*(yes|no|approved|denied)\b"
     for field, pattern in patterns.items():
         for m in re.finditer(pattern, text, re.I):
             value: Any = m.group(1).strip()
@@ -56,6 +66,8 @@ def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str,
                     value = float(value.replace(",", ""))
                 except ValueError:
                     continue
+            if field == "manager_approval":
+                value = value.lower() in {"yes", "approved"}
             claims.append({"evidence_id": eid, "field_name": field, "value": value, "document_id": eid, "page": page, "char_start": m.start(), "char_end": m.end(), "text_span": text[max(0,m.start()-50):m.end()+50], "extraction_confidence": .72, "entity_key": filename})
     return claims
 
@@ -89,11 +101,13 @@ async def upload_document(case_id: str, file: UploadFile = File(...)):
     did = str(uuid.uuid4()); name = Path(file.filename or "upload").name; digest = hashlib.sha256(data).hexdigest()
     doc = {"id": did, "filename": name, "mime_type": file.content_type, "sha256": digest, "size": len(data), "page_count": len(pages), "extraction_status": status, "storage_key": f"{did}.bin"}
     claims = [claim for page, text in pages for claim in extract(text, did, name, page)]
+    chunks = chunk_pages(pages)
+    embeddings = await run_in_threadpool(embed_texts, [chunk["text"] for chunk in chunks])
     get_storage().put(doc["storage_key"], data, file.content_type)
     with SessionLocal() as db:
-        repositories.save_document(db, case_id, doc); repositories.save_claims(db, case_id, claims)
+        repositories.save_document(db, case_id, doc); repositories.save_chunks(db, did, chunks, embeddings); repositories.save_claims(db, case_id, claims)
         ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name}, db)
-    return {"document": doc, "claims": claims}
+    return {"document": doc, "claims": claims, "chunk_count": len(chunks), "embedding_status": "complete" if embeddings else "unavailable"}
 
 @app.post("/api/v1/cases/{case_id}/structured-evidence")
 def add_structured(case_id: str, body: StructuredEvidence):
@@ -128,16 +142,17 @@ def analyze(case_id: str):
                 matched = any((operator == "gt" and float(v) > float(expected)) or (operator == "gte" and float(v) >= float(expected)) or (operator == "in" and str(v).casefold() in {str(x).casefold() for x in expected}) or (operator == "equals" and str(v).casefold() == str(expected).casefold()) for v in values)
             except (TypeError, ValueError):
                 matched = False
-        missing_for_rule = [item for item in rule.get("required_evidence", []) if item not in fields]
-        status = "PENDING" if missing_for_rule and (not field or matched) else "FAIL" if matched and rule.get("on_match") == "REJECT" else "PASS"
+        missing_for_rule = [item for item in rule.get("required_evidence", []) if item not in fields] if not field or matched else []
+        status = "NOT_APPLICABLE" if field and not matched else "PENDING" if missing_for_rule else "FAIL" if matched and rule.get("on_match") == "REJECT" else "PASS"
         checks.append({"policy": rule.get("key", rule.get("name", "unnamed")), "status": status, "missing_evidence": missing_for_rule})
         rejected = rejected or status == "FAIL"
     processing_pending = any(d["extraction_status"] != "complete" for d in case["documents"])
-    decision = "REJECT" if rejected else "MANUAL_REVIEW" if missing or contradictions or processing_pending or any(c["status"] == "PENDING" for c in checks) else "APPROVE"
+    audit_verdict = "INSUFFICIENT"  # Independent auditor is a Phase 4 capability.
+    decision = "REJECT" if rejected else "MANUAL_REVIEW" if missing or contradictions or processing_pending or audit_verdict != "AGREE" or any(c["status"] == "PENDING" for c in checks) else "APPROVE"
     document_evidence = [{"evidence_id": d["id"], "filename": d["filename"], "sha256": d["sha256"], "extraction_status": d["extraction_status"]} for d in case["documents"]]
     cited = list(dict.fromkeys(c["evidence_id"] for c in case["claims"]))
     cited.extend(d["id"] for d in case["documents"] if d["id"] not in cited)
-    did = str(uuid.uuid4()); report = {"decision_id": did, "case_id": case_id, "decision": decision, "trust_score": 75 if missing or contradictions or processing_pending else 90, "reasons": ["Deterministic configured rules applied; AI assertions are not policy results."], "evidence_used": cited, "documents": document_evidence, "claim_count": len(case["claims"]), "contradictions": contradictions, "missing_evidence": missing, "policy_checks": checks, "audit":{"verdict":"INSUFFICIENT","findings":["Independent auditor is not configured; conservative review applied."]}, "versions":{"workflow":"0.1.0","policy_bundle":f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}","policy_hash":DEMO_POLICY.content_hash,"extractor":"regex-v1"}}
+    did = str(uuid.uuid4()); report = {"decision_id": did, "case_id": case_id, "decision": decision, "trust_score": 75 if missing or contradictions or processing_pending or audit_verdict != "AGREE" else 90, "reasons": ["Independent audit is unavailable; manual review is required." if not rejected else "A configured policy rejected the claim."], "evidence_used": cited, "documents": document_evidence, "claim_count": len(case["claims"]), "contradictions": contradictions, "missing_evidence": missing, "policy_checks": checks, "audit":{"verdict":audit_verdict,"findings":["Independent auditor is not configured; conservative review applied."]}, "versions":{"workflow":"0.1.0","policy_bundle":f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}","policy_hash":DEMO_POLICY.content_hash,"extractor":"regex-v1"}}
     with SessionLocal() as db:
         report["ledger_event_hash"] = ledger_add("DECISION_RECORDED", did, report, db)
         repositories.save_decision(db, report)
@@ -152,14 +167,62 @@ def get_case(case_id: str):
 @app.get("/api/v1/cases/{case_id}/evidence")
 def get_evidence(case_id: str):
     case = get_case(case_id)
-    return {"documents": case["documents"], "claims": case["claims"]}
+    with SessionLocal() as db:
+        chunks = repositories.load_chunks(db, case_id)
+        entities = repositories.load_entities(db, case_id)
+    return {"documents": case["documents"], "chunks": chunks, "claims": case["claims"], "entities": entities}
+
+@app.get("/api/v1/cases/{case_id}/retrieve")
+def retrieve(case_id: str, q: str, limit: int = 8):
+    if not 1 <= len(q) <= 500 or not 1 <= limit <= 25: raise HTTPException(422, "Invalid query or limit")
+    with SessionLocal() as db:
+        if not repositories.case_exists(db, case_id): raise HTTPException(404, "Case not found")
+        lexical = repositories.lexical_retrieve(db, case_id, q, limit)
+        vector = embed_texts([q])
+        semantic = repositories.semantic_retrieve(db, case_id, vector[0], limit) if vector else []
+    hits = fuse(lexical, semantic, limit)
+    policy_texts = [rule.key + " " + str(rule.condition) + " " + " ".join(rule.required_evidence) for rule in DEMO_POLICY.rules]
+    policy_vectors = embed_texts(policy_texts) if vector else None
+    policy_hits = []
+    for index, rule in enumerate(DEMO_POLICY.rules):
+        lexical_match = any(term.lower() in policy_texts[index].lower() for term in q.split())
+        similarity = float(np.dot(vector[0], policy_vectors[index])) if vector and policy_vectors else None
+        if lexical_match or similarity is not None and similarity >= 0.38:
+            policy_hits.append({"policy_key": DEMO_POLICY.policy_key, "version": DEMO_POLICY.version, "rule": rule.key, "content_hash": DEMO_POLICY.content_hash, "lexical_match": lexical_match, "semantic_score": similarity})
+    policy_hits.sort(key=lambda item: (not item["lexical_match"], -(item["semantic_score"] or 0)))
+    return {"query": q, "mode": "hybrid" if semantic else "lexical", "semantic_available": bool(semantic), "results": hits, "policies": policy_hits}
 
 @app.get("/api/v1/cases/{case_id}/graph")
 def graph(case_id: str):
     c = get_case(case_id); nodes = [{"id": case_id,"type":"Case","label":c["title"]}]; edges = []
-    for d in c["documents"]: nodes.append({"id":d["id"],"type":"Document","label":d["filename"]}); edges.append({"source":case_id,"target":d["id"],"type":"HAS_EVIDENCE"})
-    for i,x in enumerate(c["claims"]): nodes.append({"id":f"claim-{i}","type":"Claim","label":f"{x['field_name']}: {x['value']}"}); edges.append({"source":x["evidence_id"],"target":f"claim-{i}","type":"SUPPORTS"})
-    return {"nodes":nodes,"edges":edges}
+    document_ids = set()
+    for d in c["documents"]:
+        document_ids.add(d["id"]); nodes.append({"id":d["id"],"type":"Document","label":d["filename"]}); edges.append({"source":case_id,"target":d["id"],"type":"HAS_EVIDENCE"})
+    with SessionLocal() as db:
+        chunks = repositories.load_chunks(db, case_id)
+        entities = repositories.load_entities(db, case_id)
+    for chunk in chunks:
+        nodes.append({"id":chunk["id"],"type":"Chunk","label":f"Page {chunk['page_number']}: {chunk['text'][:80]}","page":chunk["page_number"],"text":chunk["text"]})
+        edges.append({"source":chunk["id"],"target":chunk["document_id"],"type":"DERIVED_FROM"})
+    for i,x in enumerate(c["claims"]):
+        claim_id = x.get("claim_id", f"claim-{i}")
+        nodes.append({"id":claim_id,"type":"Claim","label":f"{x['field_name']}: {x['value']}","page":x.get("page"),"text":x.get("text_span")})
+        containing = next((chunk for chunk in chunks if chunk["document_id"] == x.get("document_id") and chunk["page_number"] == x.get("page") and x.get("char_start") is not None and chunk["char_start"] <= x["char_start"] and chunk["char_end"] >= x.get("char_end", x["char_start"])), None)
+        source = containing["id"] if containing else x["evidence_id"] if x["evidence_id"] in document_ids else case_id
+        edges.append({"source":claim_id,"target":source,"type":"DERIVED_FROM" if containing else "SUPPORTS"})
+    for rule in DEMO_POLICY.rules:
+        policy_id = f"policy-{rule.key}"
+        nodes.append({"id":policy_id,"type":"Policy","label":rule.key})
+        edges.append({"source":case_id,"target":policy_id,"type":"EVALUATED_BY"})
+    for entity in entities:
+        nodes.append({"id":entity["id"],"type":"Entity","label":f"{entity['entity_type']}: {entity['canonical_name']}"})
+        for claim in c["claims"]:
+            if (entity["entity_type"] == "VENDOR" and claim["field_name"] == "vendor" or entity["entity_type"] == "INVOICE" and claim["field_name"] == "invoice_id") and claim["value"] == entity["canonical_name"]:
+                edges.append({"source":claim["claim_id"],"target":entity["id"],"type":"ABOUT"})
+    projection = nx.DiGraph()
+    for node in nodes: projection.add_node(node["id"], **{key: value for key, value in node.items() if key != "id"})
+    for edge in edges: projection.add_edge(edge["source"], edge["target"], type=edge["type"])
+    return {"nodes": [{"id": node_id, **attributes} for node_id, attributes in projection.nodes(data=True)], "edges": [{"source": source, "target": target, **attributes} for source, target, attributes in projection.edges(data=True)]}
 
 @app.get("/api/v1/decisions/{decision_id}")
 def decision(decision_id: str):

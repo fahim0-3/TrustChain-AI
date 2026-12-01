@@ -1,6 +1,8 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { ShieldCheck, FilePlus2, Activity, RefreshCw } from 'lucide-react';
+import { ReactFlow, Background, Controls, type Node, type Edge } from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
 import './style.css';
 
 const API = 'http://localhost:8001/api/v1';
@@ -27,6 +29,8 @@ function App() {
   const [notice, setNotice] = React.useState('');
   const [metrics, setMetrics] = React.useState<Metrics | null>(null);
   const [healthy, setHealthy] = React.useState(false);
+  const [graph, setGraph] = React.useState<{nodes: Node[]; edges: Edge[]} | null>(null);
+  const [selectedEvidence, setSelectedEvidence] = React.useState('');
 
   async function refreshStatus() {
     try {
@@ -62,6 +66,18 @@ function App() {
       const analyzed = await fetch(`${API}/cases/${currentCase.id}/analyze`, { method: 'POST' });
       if (!analyzed.ok) throw new Error('Analysis failed');
       setReport(await analyzed.json());
+      const graphResponse = await fetch(`${API}/cases/${currentCase.id}/graph`);
+      if (graphResponse.ok) {
+        const raw = await graphResponse.json();
+        const types = new Map<string, number>();
+        const nodes: Node[] = raw.nodes.map((item: {id:string;type:string;label:string;text?:string}) => {
+          const index = types.get(item.type) ?? 0;
+          types.set(item.type, index + 1);
+          const rank = {Case:0,Document:1,Chunk:2,Claim:3,Entity:4,Policy:4}[item.type as 'Case'|'Document'|'Chunk'|'Claim'|'Entity'|'Policy'] ?? 4;
+          return {id:item.id,position:{x:rank*240,y:index*110},data:{label:item.label,sourceText:item.text},style:{width:190,border:'1px solid #b8d0c7',borderRadius:8,padding:8,fontSize:12,background:'#fff'}};
+        });
+        setGraph({nodes,edges:raw.edges.map((edge:{source:string;target:string;type:string},index:number) => ({id:`edge-${index}`,source:edge.source,target:edge.target,label:edge.type,style:{stroke:'#7b9d91'}}))});
+      }
       await refreshStatus();
       setNotice('Analysis completed. Evidence remains linked to its source.');
     } catch (error) {
@@ -90,7 +106,7 @@ function App() {
           <div className="panelhead"><div><small>START A REVIEW</small><h2>New decision</h2></div><FilePlus2/></div>
           <label>Case name<input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. March travel reimbursement"/></label>
           <label>Evidence document<input type="file" accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={e => setFile(e.target.files?.[0] || null)}/></label>
-          <p className="hint">Text, CSV, JSON, and text-based PDFs are extracted. Scanned PDFs and images need OCR and stay in review.</p>
+          <p className="hint">Text, CSV, JSON, PDFs, and images are extracted. Documents with unreadable text stay in review.</p>
           <button disabled={busy} onClick={create}>{busy ? 'Analyzing…' : 'Create case & analyze'}</button>
           {notice && <p className="notice">{notice}</p>}
         </article>
@@ -110,6 +126,7 @@ function App() {
           </> : <p className="muted">Create a case to see its evidence based recommendation, policy checks and audit status.</p>}
         </article>
       </div>
+      {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a chunk or claim to inspect its source text.</p><div className="graph-canvas"><ReactFlow nodes={graph.nodes} edges={graph.edges} fitView onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
       <footer>Prototype · rules are deterministic · uploaded documents are treated as evidence only {caseId && <span>· Case {caseId.slice(0, 8)}</span>}</footer>
     </section>
   </main>;
