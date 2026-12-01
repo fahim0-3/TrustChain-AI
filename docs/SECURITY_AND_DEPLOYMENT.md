@@ -12,7 +12,7 @@ Uploaded content is treated as untrusted evidence; it is never executed. Upload 
 
 ## CI and evaluation
 
-GitHub Actions builds backend and frontend containers, runs backend unit tests, and evaluates the checked-in 30-case synthetic dataset. The evaluator prints versioned case-level outcomes and summary accuracy. These fixtures are a smoke dataset, not representative production evidence; do not present their accuracy as real-world performance. `python datasets/generate_cases.py` regenerates the fixture deterministically; review the generated diff before committing.
+GitHub Actions builds backend and frontend containers, runs backend unit tests and PostgreSQL lifecycle tests, builds the frontend, and evaluates the checked-in 100-case synthetic dataset. The evaluator prints versioned case-level outcomes and summary accuracy. These fixtures are a smoke dataset, not representative production evidence; do not present their accuracy as real-world performance. `python datasets/generate_cases.py` regenerates the fixture deterministically; review the generated diff before committing.
 
 ## Demo walkthrough
 
@@ -22,3 +22,13 @@ GitHub Actions builds backend and frontend containers, runs backend unit tests, 
 4. Export the report and check `/api/v1/ledger/verify` for ledger integrity.
 
 Use synthetic data only. The workspace reviewer identity is a demo placeholder, not authentication.
+
+## Live provider verification
+
+Set `LLM_PRIMARY_PROVIDER=openai`, `OPENAI_API_KEY`, and `LLM_MODEL` in your local environment configuration, then run `docker compose run --rm --no-deps backend python /app/evaluations/provider_smoke.py`. This explicitly calls the configured model with synthetic claims and checks its citations, independent audit, and final gate without changing the database. It exits 2 when configuration is absent, 1 on fallback or failed checks, and 0 on success. It never prints API keys. A configured model call may incur provider charges. A successful deterministic fallback is not counted as a successful live provider check.
+
+## Learning demonstration
+
+Register a verified issuer, select it for an invoice upload, and analyze a complete INR invoice. Record an incorrect verified outcome and a high-confidence source attribution tied to that invoice. Upload a different invoice with a new invoice ID under the same registered issuer, then compare the source-reliability score component. An unrelated registered issuer retains its separate history. This demonstrates transfer across cases; it does not establish calibrated confidence or real-world accuracy.
+
+New replay reports use their original immutable inputs. Older decisions lack that snapshot and must be analyzed again before replay. The database lifecycle suite rolls its sample records back and verifies both learning transfer and rollback when a ledger write fails. It substitutes embeddings and object storage, so a separate real-document acceptance run is still needed to assess OCR and storage behavior in the deployment environment.

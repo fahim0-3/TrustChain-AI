@@ -32,7 +32,7 @@ class DecisionWorkflowTests(unittest.TestCase):
             state = run_decision("case-1", BUNDLE)
         self.assertEqual(state["stages"], ["load_evidence", "validate", "propose", "independent_audit", "calculate_score", "decision_gate"])
         self.assertEqual([item["stage"] for item in state["stage_timings"]], state["stages"])
-        self.assertTrue(all(item["status"] == "completed" and item["duration_ms"] >= 0
+        self.assertTrue(all(item["status"] in {"completed", "degraded"} and item["duration_ms"] >= 0
                             for item in state["stage_timings"]))
         save_contradictions.assert_called_once()
         save_checks.assert_called_once()
@@ -65,6 +65,8 @@ class DecisionWorkflowTests(unittest.TestCase):
         self.assertEqual(state["final_decision"], "MANUAL_REVIEW")
         self.assertEqual(state["audit"]["verdict"], "INSUFFICIENT")
         self.assertEqual(state["errors"], ["independent_audit_failed"])
+        timing = next(item for item in state["stage_timings"] if item["stage"] == "independent_audit")
+        self.assertEqual(timing["status"], "degraded")
 
     def test_unknown_case_stops_before_validation(self):
         session = MagicMock()

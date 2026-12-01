@@ -6,7 +6,7 @@ from .policy_config import PolicyBundle
 from .policy_engine import evaluate
 
 AUDITOR_VERSION = "independent-auditor-v1"
-SCORE_VERSION = "trust-score-v1"
+SCORE_VERSION = "trust-score-v2"
 APPROVE_THRESHOLD = 80.0
 WEIGHTS = {"completeness": 0.30, "consistency": 0.25, "source_reliability": 0.20,
            "verification": 0.15, "audit_agreement": 0.10}
@@ -77,8 +77,13 @@ def calculate_score(case: dict, bundle: PolicyBundle, checks: list[dict],
                   for item in contradictions if item.get("status", "open") != "resolved")
     consistency = max(0.0, 1.0 - penalty)
     reliability_by_source = reliability_by_source or {}
-    sources = {claim["evidence_id"] for claim in case["claims"]}
-    source_reliability = (sum(reliability_by_source.get(source, 0.9) for source in sources) / len(sources)) if sources else 0.9
+    # Multiple uploads from one registered source must not amplify its voting weight.
+    grouped_sources: dict[str, float] = {}
+    for claim in case["claims"]:
+        key = claim.get("source_id") or claim["evidence_id"]
+        value = reliability_by_source.get(claim["evidence_id"], 0.9)
+        grouped_sources[key] = min(grouped_sources.get(key, value), value)
+    source_reliability = sum(grouped_sources.values()) / len(grouped_sources) if grouped_sources else 0.9
     critical = [claim for claim in case["claims"] if claim["field_name"] in required]
     verification = sum(claim.get("verification_status") == "verified" for claim in critical) / len(critical) if critical else 0.0
     audit_agreement = {"AGREE": 1.0, "INSUFFICIENT": 0.4, "DISAGREE": 0.0}.get(audit["verdict"], 0.0)
@@ -87,6 +92,7 @@ def calculate_score(case: dict, bundle: PolicyBundle, checks: list[dict],
                   "audit_agreement": audit_agreement}
     score = round(100 * max(0.0, min(1.0, sum(WEIGHTS[key] * value for key, value in components.items()))), 2)
     return {"score": score, "components": components, "weights": WEIGHTS,
+            "source_reliability_inputs": grouped_sources,
             "approve_threshold": APPROVE_THRESHOLD, "version": SCORE_VERSION,
             "interpretation": "heuristic, not calibrated probability"}
 

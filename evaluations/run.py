@@ -1,5 +1,6 @@
 """Measure deterministic component ablations on a versioned synthetic dataset."""
 import json
+import argparse
 import statistics
 import sys
 import time
@@ -40,7 +41,7 @@ def summarize(rows: list[dict], elapsed: list[float]) -> dict:
     policy_scores = binary_metrics(rows, "expected_policy_violation", "policy_violation_detected")
     missing_scores = binary_metrics(rows, "expected_missing_evidence", "missing_evidence_detected")
     policy_availability_scores = binary_metrics(rows, "expected_policy_unavailable", "policy_unavailable_detected")
-    citations = [row["citation_id_validity"] for row in rows]
+    citations = [row["citation_id_validity"] for row in rows if row["citation_id_validity"] is not None]
     review_rate = sum(row["predicted"] == "MANUAL_REVIEW" for row in rows) / len(rows) if rows else 0.0
     return {
         "case_count": len(rows), "accuracy": round(accuracy, 4),
@@ -50,7 +51,7 @@ def summarize(rows: list[dict], elapsed: list[float]) -> dict:
         "policy_violation_detection": policy_scores,
         "missing_evidence_detection": missing_scores,
         "policy_unavailable_detection": policy_availability_scores,
-        "citation_id_validity": round(sum(citations) / len(citations), 4) if citations else 0.0,
+        "citation_id_validity": round(sum(citations) / len(citations), 4) if citations else None,
         "median_latency_ms": round(statistics.median(elapsed), 2) if elapsed else 0.0,
     }
 
@@ -74,7 +75,8 @@ def run_configuration(cases: list[dict], bundle, configuration: str) -> tuple[di
             else:
                 rationale = "All available deterministic checks passed."
             evidence_ids = list(dict.fromkeys([claim["evidence_id"] for claim in case["claims"]]))
-            proposal = {"decision": policy_decision, "rationale": rationale, "evidence_ids": evidence_ids}
+            proposed = "MANUAL_REVIEW" if contradictions and policy_decision != "REJECT" else policy_decision
+            proposal = {"decision": proposed, "rationale": rationale, "evidence_ids": evidence_ids}
             audit = audit_proposal(case, bundle, proposal, checks, contradictions, prior)
             score = calculate_score(case, bundle, checks, contradictions, audit, {})
             predicted, _ = decision_gate(case, checks, contradictions, audit, score)
@@ -100,13 +102,21 @@ def run_configuration(cases: list[dict], bundle, configuration: str) -> tuple[di
             "missing_evidence_detected": bool(missing),
             "expected_policy_unavailable": bool(fixture.get("expected_policy_unavailable")),
             "policy_unavailable_detected": policy_unavailable,
-            "citation_id_validity": 1.0 if configuration != "C_full_deterministic_gate" or set(proposal["evidence_ids"]) <= known_evidence else 0.0,
+            "citation_id_validity": (float(set(proposal["evidence_ids"]) <= known_evidence)
+                                     if configuration == "C_full_deterministic_gate" else None),
         })
     return summarize(results, elapsed), results
 
 
 def main():
-    dataset = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "datasets" / "synthetic_v2.jsonl"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dataset", nargs="?", type=Path, default=ROOT / "datasets" / "synthetic_v2.jsonl")
+    parser.add_argument("--min-accuracy", type=float, default=1.0)
+    parser.add_argument("--min-contradiction-recall", type=float, default=1.0)
+    arguments = parser.parse_args()
+    if not all(0 <= value <= 1 for value in (arguments.min_accuracy, arguments.min_contradiction_recall)):
+        parser.error("Evaluation thresholds must be between 0 and 1")
+    dataset = arguments.dataset
     bundle_path = ROOT / "backend" / "policies" / "demo-expense.json"
     if not bundle_path.exists():
         bundle_path = ROOT / "policies" / "demo-expense.json"
@@ -130,7 +140,13 @@ def main():
         "configurations": configurations,
         "scope": "synthetic deterministic component ablation; A is policy-only, B adds contradictions, C adds independent audit and trust gate; not a live-LLM or production benchmark",
     }
+    report["thresholds"] = {"accuracy": arguments.min_accuracy,
+                            "contradiction_recall": arguments.min_contradiction_recall}
+    report["passed"] = (full["accuracy"] >= arguments.min_accuracy and
+                        full["contradiction_detection"]["recall"] >= arguments.min_contradiction_recall)
     print(json.dumps(report, indent=2))
+    if not report["passed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

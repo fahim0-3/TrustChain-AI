@@ -29,6 +29,7 @@ type Report = {
   score_breakdown: {components: Record<string, number>; approve_threshold: number};
 };
 type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id: string};
+type RegisteredSource = {id:string;reference:string;display_name:string};
 type Attribution = {id: string; category: string; contributors: {items: string[]; evidence: string[]}; confidence: number; rationale: string};
 type LedgerEvent = {sequence_no: number; event_type: string; entity_id: string; previous_hash: string; event_hash: string; created_at: string};
 type DecisionSummary = {decision_id:string;case_id:string;case_title:string;decision:Report['decision'];trust_score:number;created_at:string};
@@ -44,6 +45,11 @@ function App() {
   const [title, setTitle] = React.useState('');
   const [caseId, setCaseId] = React.useState('');
   const [files, setFiles] = React.useState<File[]>([]);
+  const [sources, setSources] = React.useState<RegisteredSource[]>([]);
+  const [documentSource, setDocumentSource] = React.useState('');
+  const [paymentSource, setPaymentSource] = React.useState('');
+  const [sourceReference, setSourceReference] = React.useState('');
+  const [sourceName, setSourceName] = React.useState('');
   const [paymentVendor, setPaymentVendor] = React.useState('');
   const [paymentInvoiceId, setPaymentInvoiceId] = React.useState('');
   const [paymentAmount, setPaymentAmount] = React.useState('');
@@ -84,6 +90,30 @@ function App() {
     } catch { setHealthy(false); }
   }
   React.useEffect(() => { void refreshStatus(); }, []);
+  React.useEffect(() => {
+    if (!session) return;
+    apiFetch(`${API}/sources`).then(async response => {
+      if (!response.ok) throw new Error('Could not load registered sources');
+      setSources(await response.json());
+    }).catch(error => setNotice(error.message));
+  }, [session]);
+
+  async function registerSource() {
+    setBusy(true);
+    try {
+      const response = await apiFetch(`${API}/sources`, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({reference:sourceReference.trim(),display_name:sourceName.trim()}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not register source');
+      setSources(previous => [...previous, data]);
+      setDocumentSource(data.id);
+      setSourceReference(''); setSourceName('');
+      setNotice('Source registered. Select it again for future documents from the same issuer.');
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not register source'); }
+    finally { setBusy(false); }
+  }
 
   async function loadLedgerPage(offset: number, append = false) {
     try {
@@ -175,6 +205,7 @@ function App() {
         setProgressStage(`Uploading document ${index + 1} of ${files.length}…`);
         const form = new FormData();
         form.append('file', file);
+        if (documentSource) form.append('source_id', documentSource);
         const uploaded = await apiFetch(`${API}/cases/${currentCase.id}/documents`, { method: 'POST', body: form });
         if (!uploaded.ok) {
           const error = await uploaded.json();
@@ -190,7 +221,7 @@ function App() {
         setProgressStage('Adding structured payment evidence…');
         const structured = await apiFetch(`${API}/cases/${currentCase.id}/structured-evidence`, {
           method: 'POST', headers: {'Content-Type':'application/json'},
-          body: JSON.stringify({facts, source_name:'Structured payment record', currency:paymentCurrency}),
+          body: JSON.stringify({facts, source_name:'Structured payment record', currency:paymentCurrency, source_id:paymentSource || null}),
         });
         if (!structured.ok) {
           const error = await structured.json();
@@ -368,6 +399,10 @@ function App() {
           <div className="panelhead"><div><small>START A REVIEW</small><h2>New decision</h2></div><FilePlus2/></div>
           <label>Case name<input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. March travel reimbursement"/></label>
           <label>Evidence documents<input ref={uploadInput} type="file" multiple accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={e => setFiles(Array.from(e.target.files || []))}/></label>
+          <label>Document issuer<select value={documentSource} onChange={e => setDocumentSource(e.target.value)}><option value="">Unregistered · this upload only</option>{sources.map(source => <option key={source.id} value={source.id}>{source.display_name} · {source.reference}</option>)}</select></label>
+          <p className="hint">Select an issuer you have verified. Its outcome history informs future reviews. This selection applies to all documents in this upload.</p>
+          <details className="structured-entry"><summary>Register an issuer</summary><label>Source reference<input value={sourceReference} onChange={e => setSourceReference(e.target.value)} placeholder="e.g. supplier-account-104" maxLength={160}/></label><label>Display name<input value={sourceName} onChange={e => setSourceName(e.target.value)} placeholder="e.g. Acme Services" maxLength={160}/></label><button type="button" disabled={busy || !sourceReference.trim() || !sourceName.trim()} onClick={registerSource}>Register issuer</button></details>
+          <label>Payment record source<select value={paymentSource} onChange={e => setPaymentSource(e.target.value)}><option value="">Unregistered · this record only</option>{sources.map(source => <option key={source.id} value={source.id}>{source.display_name} · {source.reference}</option>)}</select></label>
           {files.length > 0 && <p className="hint">{files.length} document{files.length === 1 ? '' : 's'} selected: {files.map(selected => selected.name).join(', ')}</p>}
           <details className="structured-entry"><summary>Add structured payment record <span>(optional)</span></summary><div className="structured-grid"><label>Vendor<input value={paymentVendor} onChange={e => setPaymentVendor(e.target.value)} placeholder="e.g. Acme Services"/></label><label>Invoice ID<input value={paymentInvoiceId} onChange={e => setPaymentInvoiceId(e.target.value)} placeholder="e.g. INV-1042"/></label><label>Payment amount<input inputMode="decimal" value={paymentAmount} onChange={e => setPaymentAmount(e.target.value)} placeholder="e.g. 1250.00"/></label><label>Currency<select value={paymentCurrency} onChange={e => setPaymentCurrency(e.target.value)}><option value="INR">INR · Indian rupee</option><option value="USD">USD · US dollar</option><option value="EUR">EUR · Euro</option><option value="GBP">GBP · Pound sterling</option></select></label><label>Payment status<select value={paymentStatus} onChange={e => setPaymentStatus(e.target.value)}><option value="">Not provided</option><option value="paid">Paid</option><option value="pending">Pending</option><option value="unpaid">Unpaid</option></select></label></div></details>
           <p className="hint">Upload several supported documents and optionally add a structured payment record. Unreadable documents stay in review.</p>

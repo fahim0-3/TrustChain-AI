@@ -160,6 +160,20 @@ class Attribution(Base):
     rationale: Mapped[str] = mapped_column(Text)
     replay_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
+class EvidenceSource(Base):
+    __tablename__ = "evidence_sources"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    reference: Mapped[str] = mapped_column(String(160), unique=True)
+    display_name: Mapped[str] = mapped_column(String(160))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class EvidenceSourceBinding(Base):
+    __tablename__ = "evidence_source_bindings"
+    evidence_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_id: Mapped[str] = mapped_column(ForeignKey("evidence_sources.id"), index=True)
+
+
 class SourceReliability(Base):
     __tablename__ = "source_reliability"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))

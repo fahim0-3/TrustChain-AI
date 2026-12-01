@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -19,7 +19,8 @@ from .database import check_database, SessionLocal
 from . import repositories
 from .models import Case as CaseRow, Document as DocumentRow, LedgerEvent as LedgerEventRow
 from .models import Decision as DecisionRow, Audit as AuditRow, Outcome as OutcomeRow, Attribution as AttributionRow, Replay as ReplayRow
-from sqlalchemy import select
+from .models import EvidenceSource
+from sqlalchemy import select, text
 from .document_text import extract_pages, DocumentParsingError
 from .policy_config import load_bundle, resolve_bundle
 from .storage import get_storage
@@ -36,6 +37,7 @@ from .ledger import GENESIS_HASH, build_ledger_record, verify_ledger_events
 from .graph_projection import build_case_graph
 from .observability import configure_logging, correlation_id_var, log_event
 from .dashboard import build_dashboard_metrics
+from .decision_snapshot import create_snapshot, load_snapshot
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 
@@ -130,6 +132,37 @@ class StructuredEvidence(BaseModel):
     facts: dict[str, Any] = Field(min_length=1, max_length=20)
     source_name: str = Field(default="structured payment record", min_length=1, max_length=160)
     currency: str | None = Field(default=None, min_length=3, max_length=3)
+    source_id: str | None = None
+
+
+class SourceCreate(BaseModel):
+    reference: str = Field(min_length=1, max_length=160)
+    display_name: str = Field(min_length=1, max_length=160)
+
+
+@app.get("/api/v1/sources")
+def list_sources():
+    with SessionLocal() as db:
+        return repositories.list_sources(db)
+
+
+@app.post("/api/v1/sources")
+def register_source(body: SourceCreate):
+    reference = body.reference.strip().casefold()
+    name = body.display_name.strip()
+    if not reference or not name:
+        raise HTTPException(422, "Source reference and name must not be blank")
+    with SessionLocal() as db:
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                       {"key": f"register-source:{reference}"})
+        if db.scalar(select(EvidenceSource).where(EvidenceSource.reference == reference)):
+            raise HTTPException(409, "Source reference already registered; select the existing source")
+        source = EvidenceSource(id=str(uuid.uuid4()), reference=reference, display_name=name)
+        db.add(source)
+        db.flush()
+        ledger_add("SOURCE_REGISTERED", source.id, {"source_id": source.id, "reference": reference}, db)
+        return {"id": source.id, "reference": reference, "display_name": name}
 
 
 STRUCTURED_FIELDS = {"amount", "payment_amount", "vendor", "invoice_id", "category",
@@ -170,6 +203,9 @@ class DemoLogin(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 def ledger_add(kind: str, entity_id: str, payload: dict[str, Any], db: Session) -> str:
+    # Serialize appenders until the surrounding transaction commits or rolls back.
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(74628319)"))
     events = repositories.read_ledger(db)
     prev = events[-1]["event_hash"] if events else GENESIS
     sequence_no = len(events) + 1
@@ -231,9 +267,12 @@ def create_case(data: CaseCreate):
     return case
 
 @app.post("/api/v1/cases/{case_id}/documents")
-async def upload_document(case_id: str, file: UploadFile = File(...)):
+async def upload_document(case_id: str, file: UploadFile = File(...), source_id: str | None = Form(None)):
     with SessionLocal() as db: case = repositories.load_case(db, case_id)
     if case is None: raise HTTPException(404, "Case not found")
+    with SessionLocal() as db:
+        if source_id and db.get(EvidenceSource, source_id) is None:
+            raise HTTPException(422, "Select a registered source")
     allowed = {"application/pdf", "image/png", "image/jpeg", "text/plain", "text/csv", "application/json"}
     if file.content_type not in allowed: raise HTTPException(415, "Unsupported file type")
     data = await file.read(10 * 1024 * 1024 + 1)
@@ -252,13 +291,17 @@ async def upload_document(case_id: str, file: UploadFile = File(...)):
     embeddings = await run_in_threadpool(embed_texts, [chunk["text"] for chunk in chunks])
     get_storage().put(doc["storage_key"], data, file.content_type)
     with SessionLocal() as db:
+        repositories.bind_evidence_source(db, did, source_id)
         repositories.save_document(db, case_id, doc); repositories.save_chunks(db, did, chunks, embeddings); repositories.save_claims(db, case_id, claims)
         repositories.sync_evidence_relations(db, case_id)
-        ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name}, db)
+        ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name, "source_id": source_id}, db)
     return {"document": doc, "claims": claims, "chunk_count": len(chunks), "embedding_status": "complete" if embeddings else "unavailable"}
 
 @app.post("/api/v1/cases/{case_id}/structured-evidence")
 def add_structured(case_id: str, body: StructuredEvidence):
+    with SessionLocal() as db:
+        if body.source_id and db.get(EvidenceSource, body.source_id) is None:
+            raise HTTPException(422, "Select a registered source")
     try:
         facts, currencies = normalize_structured_facts(body)
     except ValueError as error:
@@ -268,6 +311,7 @@ def add_structured(case_id: str, body: StructuredEvidence):
     eid = str(uuid.uuid4())
     for key, value in facts.items(): case["claims"].append({"evidence_id": eid, "field_name": key, "value": value, "currency": currencies[key], "document_id": None, "text_span": body.source_name, "extraction_confidence": 1.0, "entity_key": "structured"})
     with SessionLocal() as db:
+        repositories.bind_evidence_source(db, eid, body.source_id)
         repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); repositories.sync_evidence_relations(db, case_id); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": facts, "currencies": currencies}, db)
     return {"evidence_id": eid}
 
@@ -321,6 +365,7 @@ def analyze(case_id: str):
         "policy_checks": checks,
         "audit": audit,
         "workflow_errors": state["errors"],
+        "input_snapshot": create_snapshot(case, state["prior_invoices"], state.get("reliability", {})),
         "versions": {
             "workflow": WORKFLOW_VERSION,
             "policy_bundle": f"{bundle.policy_key}-{bundle.version}",
@@ -541,7 +586,7 @@ def get_audit(decision_id: str):
 @app.post("/api/v1/decisions/{decision_id}/feedback")
 def submit_feedback(decision_id: str, body: FeedbackRequest):
     with SessionLocal() as db:
-        row = db.get(DecisionRow, decision_id)
+        row = db.scalar(select(DecisionRow).where(DecisionRow.id == decision_id).with_for_update())
         if row is None:
             raise HTTPException(404, "Decision not found")
         if repositories.load_outcome(db, decision_id) is not None:
@@ -589,7 +634,7 @@ def get_feedback(decision_id: str):
 @app.post("/api/v1/decisions/{decision_id}/attribution")
 def attribute_outcome(decision_id: str, body: AttributionRequest):
     with SessionLocal() as db:
-        row = db.get(DecisionRow, decision_id)
+        row = db.scalar(select(DecisionRow).where(DecisionRow.id == decision_id).with_for_update())
         if row is None:
             raise HTTPException(404, "Decision not found")
         outcome = repositories.load_outcome(db, decision_id)
@@ -609,7 +654,12 @@ def attribute_outcome(decision_id: str, body: AttributionRequest):
                 raise HTTPException(422, "Source reliability changes require contributor IDs cited by verified feedback")
             if body.confidence >= 0.8:
                 already_attributed = repositories.source_failure_contributors(db, decision_id)
-                reliability_sources = repositories.new_source_failures(contributors, already_attributed)
+                keys = repositories.evidence_source_keys(db, set(contributors) | already_attributed)
+                seen = {keys[item] for item in already_attributed}
+                for contributor in contributors:
+                    if keys[contributor] not in seen:
+                        reliability_sources.append(contributor)
+                        seen.add(keys[contributor])
                 if not reliability_sources:
                     raise HTTPException(409, "Source reliability failure was already attributed for these contributors")
         attribution = {"category": body.category, "contributors": contributors,
@@ -643,9 +693,13 @@ def replay_decision(decision_id: str, body: ReplayRequest):
         original_row = db.get(DecisionRow, decision_id)
         if original_row is None:
             raise HTTPException(404, "Decision not found")
-        case = repositories.load_case(db, original_row.case_id)
-        prior_invoices = repositories.prior_invoice_keys(db, original_row.case_id)
-        reliability = repositories.source_reliability(db, {claim["evidence_id"] for claim in case["claims"]})
+        try:
+            snapshot = load_snapshot(original_row.report_json)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        case = snapshot["case"]
+        prior_invoices = snapshot["prior_invoices"]
+        reliability = snapshot["reliability"]
         pinned_hash = original_row.report_json.get("versions", {}).get("policy_hash")
     try:
         bundle = resolve_bundle(POLICY_DIR, datetime.fromisoformat(case["created_at"]).date(), pinned_hash)
@@ -694,6 +748,7 @@ def replay_decision(decision_id: str, body: ReplayRequest):
         "trust_score": breakdown["score"], "score_breakdown": breakdown, "reasons": reasons,
         "evidence_used": proposal["evidence_ids"], "contradictions": contradictions,
         "missing_evidence": missing, "policy_checks": checks, "audit": audit,
+        "input_snapshot": create_snapshot(case, prior_invoices, reliability),
         "replay": {"replay_id": replay_id, "original_decision_id": decision_id, "overrides": override_records, "reason": body.reason, "change_detected": changed},
         "versions": {"workflow": original_row.report_json.get("versions", {}).get("workflow", WORKFLOW_VERSION),
                      "policy_bundle": f"{bundle.policy_key}-{bundle.version}",

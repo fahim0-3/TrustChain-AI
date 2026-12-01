@@ -16,7 +16,7 @@ from .decision_audit import audit_proposal, calculate_score, decision_gate
 from .proposal_provider import propose_with_provider
 from .observability import log_event
 
-WORKFLOW_VERSION = "decision-audit-v3"
+WORKFLOW_VERSION = "decision-audit-v4"
 
 
 class DecisionState(TypedDict, total=False):
@@ -34,6 +34,7 @@ class DecisionState(TypedDict, total=False):
     final_decision: str
     reasons: list[str]
     stage_timings: list[dict[str, Any]]
+    reliability: dict[str, float]
 
 
 def create_workflow(bundle: PolicyBundle):
@@ -89,6 +90,7 @@ def create_workflow(bundle: PolicyBundle):
 
     def score(state: DecisionState) -> dict:
         source_ids = {claim["evidence_id"] for claim in state["case"]["claims"]}
+        reliability = {}
         try:
             with SessionLocal() as db:
                 reliability = repositories.source_reliability(db, source_ids)
@@ -99,7 +101,7 @@ def create_workflow(bundle: PolicyBundle):
             breakdown = {"score": 0.0, "components": {}, "weights": {}, "approve_threshold": 80.0,
                          "version": "trust-score-v1", "interpretation": "score unavailable; manual review required"}
             errors = state["errors"] + ["score_failed"]
-        return {"score_breakdown": breakdown, "errors": errors, "stages": state["stages"] + ["calculate_score"]}
+        return {"score_breakdown": breakdown, "reliability": reliability, "errors": errors, "stages": state["stages"] + ["calculate_score"]}
 
     def gate(state: DecisionState) -> dict:
         if state["errors"]:
@@ -122,9 +124,10 @@ def create_workflow(bundle: PolicyBundle):
                           duration_ms=duration_ms)
                 raise
             duration_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            degraded = bool(set(result.get("errors", [])) - set(state.get("errors", [])))
             timing = {"stage": name, "started_at": started_iso,
-                      "duration_ms": duration_ms, "status": "completed"}
-            log_event(20, "decision.workflow.stage_completed", stage=name,
+                      "duration_ms": duration_ms, "status": "degraded" if degraded else "completed"}
+            log_event(30 if degraded else 20, "decision.workflow.stage_degraded" if degraded else "decision.workflow.stage_completed", stage=name,
                       case_id=state.get("case_id"), duration_ms=duration_ms)
             return {**result, "stage_timings": state.get("stage_timings", []) + [timing]}
         return run

@@ -53,6 +53,10 @@ def build_case_graph(case: dict[str, Any], chunks: list[dict[str, Any]],
                  page=claim.get("page"), text=claim.get("text_span"),
                  currency=claim.get("currency"), extraction_confidence=claim.get("extraction_confidence"))
         source_id = source_nodes.get(evidence_id)
+        registered = claim.get("source_id", "")
+        if registered.startswith("source:"):
+            add_node(registered, "RegisteredSource", "Registered issuer", source_key=registered)
+            add_edge(source_id, registered, "ISSUED_BY")
         add_edge(claim["claim_id"], source_id, "DERIVED_FROM",
                  evidence_id=evidence_id, confidence=claim.get("extraction_confidence"))
 

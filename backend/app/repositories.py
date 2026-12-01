@@ -3,20 +3,48 @@ import uuid
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
 from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation, Audit, SourceReliability, Outcome, Attribution, Replay
+from .models import EvidenceSource, EvidenceSourceBinding
+
+
+def evidence_source_keys(db: Session, evidence_ids) -> dict[str, str]:
+    ids = set(evidence_ids)
+    if not ids:
+        return {}
+    rows = db.scalars(select(EvidenceSourceBinding).where(EvidenceSourceBinding.evidence_id.in_(ids))).all()
+    bindings = {row.evidence_id: f"source:{row.source_id}" for row in rows}
+    return {evidence_id: bindings.get(evidence_id, evidence_id) for evidence_id in ids}
+
+
+def bind_evidence_source(db: Session, evidence_id: str, source_id: str | None) -> None:
+    if source_id:
+        if db.get(EvidenceSource, source_id) is None:
+            raise LookupError("Registered source not found")
+        db.add(EvidenceSourceBinding(evidence_id=evidence_id, source_id=source_id))
+        db.flush()
+
+
+def list_sources(db: Session) -> list[dict]:
+    rows = db.scalars(select(EvidenceSource).order_by(EvidenceSource.display_name)).all()
+    return [{"id": row.id, "reference": row.reference, "display_name": row.display_name}
+            for row in rows]
 
 
 def source_reliability(db: Session, source_ids: set[str]) -> dict[str, float]:
     if not source_ids:
         return {}
-    rows = db.scalars(select(SourceReliability).where(SourceReliability.source_key.in_(source_ids))).all()
-    return {row.source_key: row.alpha / (row.alpha + row.beta) for row in rows if row.alpha + row.beta > 0}
+    keys = evidence_source_keys(db, source_ids)
+    # Keep old evidence-level history conservative when a registered identity is present.
+    rows = db.scalars(select(SourceReliability).where(SourceReliability.source_key.in_(set(keys.values()) | source_ids))).all()
+    values = {row.source_key: row.alpha / (row.alpha + row.beta) for row in rows if row.alpha + row.beta > 0}
+    return {eid: min(values[key] for key in {eid, source_key} if key in values)
+            for eid, source_key in keys.items() if eid in values or source_key in values}
 
 
 def save_audit(db: Session, decision_id: str, audit: dict) -> None:
     db.add(Audit(id=str(uuid.uuid4()), decision_id=decision_id, verdict=audit["verdict"],
                  findings_json=audit["findings"], cited_evidence_ids_json=audit["cited_evidence_ids"],
                  auditor_version=audit["auditor_version"]))
-    db.commit()
+    db.flush()
 
 
 def load_outcome(db: Session, decision_id: str) -> dict | None:
@@ -35,7 +63,7 @@ def save_outcome(db: Session, data: dict) -> None:
     db.add(Outcome(id=data["id"], decision_id=data["decision_id"],
                    verified_decision=data["verified_decision"], verified_by=data["verified_by"],
                    verification_note=data["verification_note"], evidence_json=data["evidence"]))
-    db.commit()
+    db.flush()
 
 
 def save_attribution(db: Session, decision_id: str, data: dict) -> str:
@@ -43,7 +71,7 @@ def save_attribution(db: Session, decision_id: str, data: dict) -> str:
     db.add(Attribution(id=attribution_id, decision_id=decision_id, category=data["category"],
                        contributors_json={"items": data["contributors"], "evidence": data["evidence"]},
                        confidence=data["confidence"], rationale=data["rationale"]))
-    db.commit()
+    db.flush()
     return attribution_id
 
 
@@ -68,7 +96,11 @@ def new_source_failures(source_keys: list[str], already_attributed: set[str]) ->
 
 
 def update_source_reliability(db: Session, source_keys: list[str], is_failure: bool, reason: str) -> None:
-    for source_key in source_keys:
+    keys = evidence_source_keys(db, source_keys)
+    for source_key in sorted(set(keys.values())):
+        if db.get_bind().dialect.name == "postgresql":
+            # Includes the first update, when there is no row to lock yet.
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": source_key})
         row = db.scalar(select(SourceReliability).where(SourceReliability.source_key == source_key))
         if row is None:
             row = SourceReliability(id=str(uuid.uuid4()), source_key=source_key, alpha=9.0, beta=1.0)
@@ -78,7 +110,7 @@ def update_source_reliability(db: Session, source_keys: list[str], is_failure: b
         else:
             row.alpha += 1
         row.last_update_reason = reason
-    db.commit()
+    db.flush()
 
 
 def save_replay(db: Session, original_id: str, overrides: list[dict], result_id: str,
@@ -87,7 +119,7 @@ def save_replay(db: Session, original_id: str, overrides: list[dict], result_id:
     db.add(Replay(id=replay_id, original_decision_id=original_id,
                   overrides_json=overrides, result_decision_id=result_id,
                   change_detected=changed))
-    db.commit()
+    db.flush()
     return replay_id
 
 
@@ -100,7 +132,7 @@ def load_replays(db: Session, original_id: str) -> list[dict]:
 def save_policy_checks(db: Session, case_id: str, bundle, checks: list[dict]) -> None:
     policy = db.scalar(select(Policy).where(Policy.policy_key == bundle.policy_key, Policy.version == bundle.version, Policy.content_hash == bundle.content_hash))
     if policy is None:
-        policy = Policy(id=str(uuid.uuid4()), policy_key=bundle.policy_key, version=bundle.version, name=bundle.policy_key, definition_json=bundle.model_dump(exclude={"content_hash"}), content_hash=bundle.content_hash, status="active")
+        policy = Policy(id=str(uuid.uuid4()), policy_key=bundle.policy_key, version=bundle.version, name=bundle.policy_key, definition_json=bundle.model_dump(mode="json", exclude={"content_hash"}), content_hash=bundle.content_hash, status="active")
         db.add(policy)
         db.flush()
     for old in db.scalars(select(PolicyEvaluation).where(PolicyEvaluation.case_id == case_id)).all():
@@ -108,7 +140,7 @@ def save_policy_checks(db: Session, case_id: str, bundle, checks: list[dict]) ->
     db.flush()
     for check in checks:
         db.add(PolicyEvaluation(id=str(uuid.uuid4()), case_id=case_id, policy_id=policy.id, status=check["status"], inputs_json={"rule": check["policy"], "values": check["inputs"], "action": check["action"]}, required_evidence_json=check["missing_evidence"] + check["invalid_evidence"], evidence_ids_json=check["evidence_ids"], explanation=check["explanation"]))
-    db.commit()
+    db.flush()
 
 def prior_invoice_keys(db: Session, case_id: str) -> list[dict]:
     rows = db.scalars(select(Claim).where(Claim.case_id != case_id, Claim.field_name.in_(["invoice_id", "vendor", "amount", "date"]))).all()
@@ -125,7 +157,7 @@ def replace_contradictions(db: Session, case_id: str, findings: list[dict]) -> N
         if not item.get("claim_a_id"):
             continue
         db.add(Contradiction(id=str(uuid.uuid4()), case_id=case_id, claim_a_id=item["claim_a_id"], claim_b_id=item.get("claim_b_id"), type=item["type"], severity=item["severity"], score=item["score"], rationale=item["rationale"], status=item["status"]))
-    db.commit()
+    db.flush()
 
 def sync_evidence_relations(db: Session, case_id: str):
     """Persist source-backed relations after ingestion; safe to call repeatedly."""
@@ -150,7 +182,7 @@ def sync_evidence_relations(db: Session, case_id: str):
             field = "vendor" if entity.entity_type == "VENDOR" else "invoice_id" if entity.entity_type == "INVOICE" else None
             if claim.field_name == field and claim.normalized_value_json.get("value") == entity.canonical_name:
                 add(claim.id, entity.id, "ABOUT", locator.get("evidence_id", claim.id), claim.extraction_confidence)
-    db.commit()
+    db.flush()
 
 def load_relations(db: Session, case_id: str) -> list[dict]:
     return [{"source": r.source_id, "target": r.target_id, "type": r.relation_type, "evidence_id": r.evidence_id, "confidence": r.confidence} for r in db.scalars(select(EvidenceRelation).where(EvidenceRelation.case_id == case_id)).all()]
@@ -168,7 +200,7 @@ def save_chunks(db: Session, document_id: str, chunks: list[dict], embeddings: l
         db.add(row)
         db.flush()
         db.execute(text("UPDATE document_chunks SET lexical_tsv = to_tsvector('english', text) WHERE id = :id"), {"id": row.id})
-    db.commit()
+    db.flush()
 
 def load_chunks(db: Session, case_id: str) -> list[dict]:
     rows = db.scalars(select(DocumentChunk).join(Document, DocumentChunk.document_id == Document.id).where(Document.case_id == case_id).order_by(DocumentChunk.document_id, DocumentChunk.page_number, DocumentChunk.char_start)).all()
@@ -190,13 +222,13 @@ def semantic_retrieve(db: Session, case_id: str, embedding: list[float], limit: 
 
 def save_case(db: Session, data: dict) -> Case:
     row = Case(id=data["id"], title=data["title"], claim_type=data["claim_type"])
-    db.add(row); db.commit(); return row
+    db.add(row); db.flush(); return row
 
 def case_exists(db: Session, case_id: str) -> bool:
     return db.get(Case, case_id) is not None
 
 def save_document(db: Session, case_id: str, data: dict):
-    db.add(Document(id=data["id"], case_id=case_id, filename=data["filename"], mime_type=data["mime_type"], storage_key=data["storage_key"], sha256=data["sha256"], page_count=data.get("page_count"), extraction_status=data["extraction_status"], metadata_json={"size":data["size"]})); db.commit()
+    db.add(Document(id=data["id"], case_id=case_id, filename=data["filename"], mime_type=data["mime_type"], storage_key=data["storage_key"], sha256=data["sha256"], page_count=data.get("page_count"), extraction_status=data["extraction_status"], metadata_json={"size":data["size"]})); db.flush()
 
 def save_claims(db: Session, case_id: str, claims: list[dict]):
     entity_types = {"vendor": "VENDOR", "invoice_id": "INVOICE"}
@@ -207,7 +239,7 @@ def save_claims(db: Session, case_id: str, claims: list[dict]):
             if existing is None:
                 db.add(Entity(id=str(uuid.uuid4()), case_id=case_id, entity_type=entity_types[c["field_name"]], canonical_name=c["value"], external_id=c["value"] if c["field_name"] == "invoice_id" else None, metadata_json={}))
                 db.flush()
-    db.commit()
+    db.flush()
 
 def load_entities(db: Session, case_id: str) -> list[dict]:
     return [{"id": e.id, "entity_type": e.entity_type, "canonical_name": e.canonical_name, "external_id": e.external_id} for e in db.scalars(select(Entity).where(Entity.case_id == case_id)).all()]
@@ -217,13 +249,28 @@ def load_case(db: Session, case_id: str) -> dict | None:
     if row is None: return None
     docs = db.scalars(select(Document).where(Document.case_id == case_id)).all()
     claims = db.scalars(select(Claim).where(Claim.case_id == case_id)).all()
-    return {"id":row.id,"title":row.title,"claim_type":row.claim_type,"created_at":row.created_at.isoformat(),"documents":[{"id":d.id,"filename":d.filename,"mime_type":d.mime_type,"sha256":d.sha256,"size":d.metadata_json.get("size",0),"extraction_status":d.extraction_status} for d in docs],"claims":[{"claim_id":c.id,"evidence_id":c.source_locator_json.get("evidence_id", c.id),"field_name":c.field_name,"value":c.normalized_value_json.get("value"),"currency":c.source_locator_json.get("currency"),"document_id":c.document_id,"page":c.source_locator_json.get("page"),"char_start":c.source_locator_json.get("char_start"),"char_end":c.source_locator_json.get("char_end"),"text_span":c.raw_text,"extraction_confidence":c.extraction_confidence,"verification_status":c.verification_status,"entity_key":"persisted"} for c in claims]}
+    keys = evidence_source_keys(db, [c.source_locator_json.get("evidence_id", c.id) for c in claims])
+    return {
+        "id": row.id, "title": row.title, "claim_type": row.claim_type,
+        "created_at": row.created_at.isoformat(),
+        "documents": [{"id": d.id, "filename": d.filename, "mime_type": d.mime_type,
+                       "sha256": d.sha256, "size": d.metadata_json.get("size", 0),
+                       "extraction_status": d.extraction_status} for d in docs],
+        "claims": [{"claim_id": c.id, "evidence_id": c.source_locator_json.get("evidence_id", c.id),
+                    "source_id": keys[c.source_locator_json.get("evidence_id", c.id)],
+                    "field_name": c.field_name, "value": c.normalized_value_json.get("value"),
+                    "currency": c.source_locator_json.get("currency"), "document_id": c.document_id,
+                    "page": c.source_locator_json.get("page"), "char_start": c.source_locator_json.get("char_start"),
+                    "char_end": c.source_locator_json.get("char_end"), "text_span": c.raw_text,
+                    "extraction_confidence": c.extraction_confidence, "verification_status": c.verification_status,
+                    "entity_key": "persisted"} for c in claims],
+    }
 
 def save_decision(db: Session, report: dict):
-    db.add(Decision(id=report["decision_id"], case_id=report["case_id"], decision=report["decision"], report_json=report, trust_score=report["trust_score"])); db.commit()
+    db.add(Decision(id=report["decision_id"], case_id=report["case_id"], decision=report["decision"], report_json=report, trust_score=report["trust_score"])); db.flush()
 
 def append_ledger(db: Session, event: dict):
-    db.add(LedgerEvent(sequence_no=event["sequence_no"], event_type=event["event_type"], entity_id=event["entity_id"], payload_canonical_json=json.dumps(event["payload"],sort_keys=True,separators=(",",":"),ensure_ascii=False), previous_hash=event["previous_hash"], event_hash=event["event_hash"])); db.commit()
+    db.add(LedgerEvent(sequence_no=event["sequence_no"], event_type=event["event_type"], entity_id=event["entity_id"], payload_canonical_json=json.dumps(event["payload"],sort_keys=True,separators=(",",":"),ensure_ascii=False), previous_hash=event["previous_hash"], event_hash=event["event_hash"])); db.flush()
 
 def read_ledger(db: Session) -> list[dict]:
     rows = db.scalars(select(LedgerEvent).order_by(LedgerEvent.sequence_no)).all()

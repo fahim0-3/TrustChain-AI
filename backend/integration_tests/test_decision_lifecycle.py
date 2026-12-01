@@ -1,0 +1,144 @@
+"""API + PostgreSQL lifecycle checks; all sample rows roll back after each test."""
+import unittest
+import uuid
+from contextlib import contextmanager
+from unittest.mock import patch, MagicMock
+
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
+
+from app.database import engine
+from app.main import app, issue_session
+
+
+class DecisionLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.connection = engine.connect()
+        self.transaction = self.connection.begin()
+        factory = sessionmaker(bind=self.connection, expire_on_commit=False,
+                               join_transaction_mode="create_savepoint")
+
+        @contextmanager
+        def isolated_session():
+            with factory.begin() as session:
+                yield session
+
+        self.patches = [patch("app.main.SessionLocal", isolated_session),
+                        patch("app.decision_workflow.SessionLocal", isolated_session),
+                        patch("app.main.embed_texts", return_value=None),
+                        patch("app.main.get_storage", return_value=MagicMock()),
+                        patch.dict("os.environ", {"LLM_PRIMARY_PROVIDER": "none"})]
+        for item in self.patches:
+            item.start()
+        self.client = TestClient(app, raise_server_exceptions=False)
+        self.headers = {"Authorization": f"Bearer {issue_session()}"}
+
+    def tearDown(self):
+        for item in reversed(self.patches):
+            item.stop()
+        self.transaction.rollback()
+        self.connection.close()
+
+    def request(self, method, path, **kwargs):
+        result = self.client.request(method, "/api/v1" + path, headers=self.headers, **kwargs)
+        self.assertEqual(result.status_code, 200, result.text)
+        return result.json()
+
+    def source(self):
+        return self.request("POST", "/sources", json={"reference": uuid.uuid4().hex,
+                                                     "display_name": "Verified demo supplier"})["id"]
+
+    def invoice(self, source):
+        case = self.request("POST", "/cases", json={"title": "Isolated lifecycle test"})
+        invoice = uuid.uuid4().hex.upper()
+        content = f"Vendor: Lifecycle Supplier\nInvoice ID: {invoice}\nAmount: INR 1000.00\n"
+        upload = self.request("POST", f"/cases/{case['id']}/documents",
+                              files={"file": ("invoice.txt", content.encode(), "text/plain")},
+                              data={"source_id": source})
+        report = self.request("POST", f"/cases/{case['id']}/analyze")
+        return case["id"], upload["document"]["id"], report
+
+    def test_attributed_failure_lowers_confidence_in_later_case_from_same_issuer(self):
+        issuer = self.source()
+        _, evidence, first = self.invoice(issuer)
+        self.assertEqual(first["decision"], "APPROVE")
+        self.request("POST", f"/decisions/{first['decision_id']}/feedback", json={
+            "verified_decision": "REJECT", "verified_by": "Lifecycle reviewer",
+            "note": "Issuer evidence was confirmed incorrect", "evidence": [evidence]})
+        attributed = self.request("POST", f"/decisions/{first['decision_id']}/attribution", json={
+            "category": "SOURCE", "contributors": [evidence], "confidence": 0.95,
+            "rationale": "Verified issuer error", "evidence": [evidence]})
+        self.assertTrue(attributed["reliability_updated"])
+        _, _, later = self.invoice(issuer)
+        _, _, unrelated = self.invoice(self.source())
+        self.assertLess(later["trust_score"], first["trust_score"])
+        self.assertEqual(first["trust_score"], 83.0)
+        self.assertEqual(later["trust_score"], 81.36)
+        self.assertEqual(unrelated["trust_score"], first["trust_score"])
+        self.assertNotEqual(first["evidence_used"], later["evidence_used"])
+        graph = self.request("GET", f"/cases/{later['case_id']}/graph")
+        self.assertTrue(graph["nodes"])
+        timeline = self.request("GET", f"/cases/{later['case_id']}/timeline")
+        self.assertTrue(timeline["events"])
+        self.assertTrue(self.request("GET", "/ledger/verify")["valid"])
+
+    def test_missing_conflicting_and_prohibited_evidence_take_expected_paths(self):
+        cases = [({"amount": "1000"}, "MANUAL_REVIEW"),
+                 ({"amount": "1000", "vendor": "Scenario supplier", "invoice_id": uuid.uuid4().hex,
+                   "payment_amount": "900"}, "MANUAL_REVIEW"),
+                 ({"amount": "1000", "vendor": "Scenario supplier", "invoice_id": uuid.uuid4().hex,
+                   "category": "prohibited"}, "REJECT")]
+        for facts, expected in cases:
+            with self.subTest(expected=expected, facts=facts):
+                case = self.request("POST", "/cases", json={"title": "Decision boundary test"})
+                self.request("POST", f"/cases/{case['id']}/structured-evidence",
+                             json={"facts": facts, "currency": "INR"})
+                report = self.request("POST", f"/cases/{case['id']}/analyze")
+                self.assertEqual(report["decision"], expected)
+                self.assertEqual(report["workflow_errors"], [])
+                if "payment_amount" in facts:
+                    self.assertTrue(report["contradictions"])
+                if "vendor" not in facts:
+                    self.assertIn("vendor", report["missing_evidence"])
+
+    def test_unregistered_issuer_and_duplicate_reference_are_rejected(self):
+        issuer = self.source()
+        sources = self.request("GET", "/sources")
+        reference = next(item["reference"] for item in sources if item["id"] == issuer)
+        duplicate = self.client.post("/api/v1/sources", headers=self.headers,
+                                     json={"reference": reference.upper(), "display_name": "Duplicate"})
+        self.assertEqual(duplicate.status_code, 409)
+        case = self.request("POST", "/cases", json={"title": "Invalid issuer"})
+        invalid = self.client.post(f"/api/v1/cases/{case['id']}/structured-evidence", headers=self.headers,
+                                   json={"facts": {"vendor": "Example"}, "source_id": "does-not-exist"})
+        self.assertEqual(invalid.status_code, 422)
+
+    def test_replay_uses_original_evidence_and_confidence_despite_later_changes(self):
+        case_id, evidence, original = self.invoice(self.source())
+        self.request("POST", f"/cases/{case_id}/structured-evidence", json={
+            "facts": {"amount": "9000"}, "currency": "INR", "source_name": "Later evidence"})
+        self.request("POST", f"/decisions/{original['decision_id']}/feedback", json={
+            "verified_decision": "APPROVE", "verified_by": "Reviewer", "evidence": [evidence]})
+        snapshot_claims = original["input_snapshot"]["payload"]["case"]["claims"]
+        amount_claim = next(c for c in snapshot_claims if c["field_name"] == "amount")
+        replay = self.request("POST", f"/decisions/{original['decision_id']}/replay", json={
+            "reason": "Unchanged original input must reproduce its result",
+            "overrides": [{"claim_id": amount_claim["claim_id"], "normalized_value_json": {"value": "1000.00"}}]})
+        self.assertEqual(replay["trust_score"], original["trust_score"])
+        self.assertEqual(replay["decision"], original["decision"])
+        self.assertEqual(replay["input_snapshot"]["payload"]["case"]["claims"], snapshot_claims)
+        self.assertEqual(self.request("GET", f"/decisions/{original['decision_id']}")["input_snapshot"],
+                         original["input_snapshot"])
+
+    def test_ledger_failure_rolls_back_feedback_and_reliability_update(self):
+        issuer = self.source()
+        _, evidence, original = self.invoice(issuer)
+        with patch("app.main.ledger_add", side_effect=RuntimeError("simulated ledger failure")):
+            failed = self.client.post(f"/api/v1/decisions/{original['decision_id']}/feedback",
+                                      headers=self.headers, json={"verified_decision": "APPROVE",
+                                      "verified_by": "Reviewer", "evidence": [evidence]})
+        self.assertEqual(failed.status_code, 500)
+        self.assertIsNone(self.request("GET", f"/decisions/{original['decision_id']}/feedback"))
+        _, _, later = self.invoice(issuer)
+        self.assertEqual(later["trust_score"], original["trust_score"])
+        self.assertTrue(self.request("GET", "/ledger/verify")["valid"])
