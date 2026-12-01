@@ -17,7 +17,11 @@ type Report = {
   documents?: DocumentEvidence[];
   missing_evidence: string[];
   contradictions: unknown[];
+  proposed_decision: string;
+  audit: {verdict: string; findings: string[]};
+  score_breakdown: {components: Record<string, number>; approve_threshold: number};
 };
+type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id: string};
 type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number} };
 
 function App() {
@@ -31,6 +35,10 @@ function App() {
   const [healthy, setHealthy] = React.useState(false);
   const [graph, setGraph] = React.useState<{nodes: Node[]; edges: Edge[]} | null>(null);
   const [selectedEvidence, setSelectedEvidence] = React.useState('');
+  const [claims, setClaims] = React.useState<Claim[]>([]);
+  const [verifiedDecision, setVerifiedDecision] = React.useState<Report['decision']>('APPROVE');
+  const [replayClaimId, setReplayClaimId] = React.useState('');
+  const [replayValue, setReplayValue] = React.useState('');
 
   async function refreshStatus() {
     try {
@@ -65,7 +73,11 @@ function App() {
       }
       const analyzed = await fetch(`${API}/cases/${currentCase.id}/analyze`, { method: 'POST' });
       if (!analyzed.ok) throw new Error('Analysis failed');
-      setReport(await analyzed.json());
+      const analyzedReport = await analyzed.json();
+      setReport(analyzedReport);
+      setVerifiedDecision(analyzedReport.decision);
+      const evidenceResponse = await fetch(`${API}/cases/${currentCase.id}/evidence`);
+      if (evidenceResponse.ok) setClaims((await evidenceResponse.json()).claims);
       const graphResponse = await fetch(`${API}/cases/${currentCase.id}/graph`);
       if (graphResponse.ok) {
         const raw = await graphResponse.json();
@@ -85,6 +97,36 @@ function App() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function submitFeedback() {
+    if (!report) return;
+    setBusy(true);
+    try {
+      const response = await fetch(`${API}/decisions/${report.decision_id}/feedback`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({verified_decision:verifiedDecision, verified_by:'Workspace reviewer', note:'Verified in the TrustChain review workspace.', evidence:report.evidence_used.slice(0,1)}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not record verified outcome');
+      setNotice(`Verified outcome recorded. ${data.matches_prediction ? 'It matches' : 'It differs from'} the recorded decision.`);
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not record feedback.'); }
+    finally { setBusy(false); }
+  }
+
+  async function runReplay() {
+    if (!report || !replayClaimId || !replayValue.trim()) return;
+    setBusy(true);
+    try {
+      const response = await fetch(`${API}/decisions/${report.decision_id}/replay`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({reason:'Reviewer counterfactual from the decision workspace.', overrides:[{claim_id:replayClaimId, normalized_value_json:{value:replayValue}}]}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not run replay');
+      setNotice(`Replay result: ${data.decision}. ${data.replay.change_detected ? 'The decision changed.' : 'The decision stayed the same.'}`);
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not run replay.'); }
+    finally { setBusy(false); }
   }
 
   const pending = report?.documents?.filter(d => d.extraction_status !== 'complete').length ?? 0;
@@ -114,6 +156,8 @@ function App() {
           <div className="panelhead"><div><small>LATEST RESULT</small><h2>{report ? 'Decision report' : 'Awaiting a case'}</h2></div><ShieldCheck/></div>
           {report ? <>
             <div className={`decision ${report.decision}`}>{report.decision.replace('_', ' ')}</div>
+            <p>Proposal: <strong>{report.proposed_decision}</strong> · Independent audit: <strong>{report.audit.verdict}</strong></p>
+            <div className="score-breakdown"><strong>Trust score breakdown</strong>{Object.entries(report.score_breakdown.components).map(([name, value]) => <div key={name}><span>{name.replaceAll('_',' ')}</span><span>{Math.round(value * 100)}%</span></div>)}<small>Approval threshold: {report.score_breakdown.approve_threshold}%</small></div>
             <p>{report.reasons?.[0]}</p>
             <dl>
               <dt>Evidence sources</dt><dd>{report.evidence_used.length}</dd>
@@ -126,6 +170,11 @@ function App() {
           </> : <p className="muted">Create a case to see its evidence based recommendation, policy checks and audit status.</p>}
         </article>
       </div>
+      {report && <article className="panel learning-panel"><div className="panelhead"><div><small>LEARNING & INVESTIGATION</small><h2>Verify and replay</h2></div><RefreshCw/></div>
+        <div className="learning-grid"><section><h3>Verified outcome</h3><label>Confirmed result<select value={verifiedDecision} onChange={event => setVerifiedDecision(event.target.value as Report['decision'])}><option value="APPROVE">Approve</option><option value="REJECT">Reject</option><option value="MANUAL_REVIEW">Manual review</option></select></label><button disabled={busy} onClick={submitFeedback}>Record verified outcome</button></section>
+        <section><h3>Counterfactual replay</h3><label>Claim to correct<select value={replayClaimId} onChange={event => setReplayClaimId(event.target.value)}><option value="">Select a claim</option>{claims.map(claim => <option key={claim.claim_id} value={claim.claim_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Corrected value<input value={replayValue} onChange={event => setReplayValue(event.target.value)} placeholder="Enter corrected evidence value"/></label><button disabled={busy || !replayClaimId || !replayValue.trim()} onClick={runReplay}>Run replay</button></section></div>
+        {notice && <p className="notice" role="status">{notice}</p>}
+      </article>}
       {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a chunk or claim to inspect its source text.</p><div className="graph-canvas"><ReactFlow nodes={graph.nodes} edges={graph.edges} fitView onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
       <footer>Prototype · rules are deterministic · uploaded documents are treated as evidence only {caseId && <span>· Case {caseId.slice(0, 8)}</span>}</footer>
     </section>

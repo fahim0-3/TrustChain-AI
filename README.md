@@ -24,6 +24,8 @@ For an incorrect verified outcome, `POST /api/v1/decisions/{id}/attribution` rec
 
 `POST /api/v1/decisions/{id}/replay` takes explicit claim-value overrides and a reason, clones the original persisted case in memory, and reruns the deterministic validation, audit, score, and gate. It saves a separate decision and replay record, leaving the original evidence and decision untouched. `GET /api/v1/decisions/{id}/replays` lists replay summaries. The demo currently pins to its configured JSON policy bundle; historical policy bundle loading is not yet available.
 
+The decision workspace displays the proposed and final decisions, independent audit verdict, and score component values. After analysis, a reviewer can record the verified outcome or select a stored claim, enter a corrected value, and run a counterfactual replay.
+
 No benchmark values are reported until measured against a frozen dataset.
 
 ## Phase 2 progress
