@@ -38,8 +38,11 @@ class PolicyEngineTests(unittest.TestCase):
         self.assertTrue(_matches(Condition(operator="all", conditions=[Condition(field="amount", operator="gt", value=4), Condition(field="amount", operator="in", value=[5, 6])]), fields)[0])
         with self.assertRaises(ValidationError):
             Condition(field="amount", operator="python_eval", value="1")
+        self.assertEqual(Condition(field="amount", operator="gt", value=20, currency="USD").currency, "USD")
         with self.assertRaises(ValidationError):
-            Condition(field="amount", operator="gt", value=20, currency="USD")
+            Condition(field="amount", operator="in", value=[20], currency="USD")
+        with self.assertRaises(ValidationError):
+            Condition(field="amount", operator="gt", value=20, currency="US")
 
 
 if __name__ == "__main__":
