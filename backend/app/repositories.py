@@ -2,7 +2,24 @@ import json
 import uuid
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent
+from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction
+
+def prior_invoice_keys(db: Session, case_id: str) -> list[dict]:
+    rows = db.scalars(select(Claim).where(Claim.case_id != case_id, Claim.field_name.in_(["invoice_id", "vendor", "amount", "date"]))).all()
+    grouped: dict[str, dict] = {}
+    for row in rows:
+        grouped.setdefault(row.case_id, {"case_id": row.case_id})[row.field_name] = row.normalized_value_json.get("value")
+    return [item for item in grouped.values() if item.get("invoice_id") and item.get("vendor")]
+
+def replace_contradictions(db: Session, case_id: str, findings: list[dict]) -> None:
+    for old in db.scalars(select(Contradiction).where(Contradiction.case_id == case_id)).all():
+        db.delete(old)
+    db.flush()
+    for item in findings:
+        if not item.get("claim_a_id"):
+            continue
+        db.add(Contradiction(id=str(uuid.uuid4()), case_id=case_id, claim_a_id=item["claim_a_id"], claim_b_id=item.get("claim_b_id"), type=item["type"], severity=item["severity"], score=item["score"], rationale=item["rationale"], status=item["status"]))
+    db.commit()
 
 def sync_evidence_relations(db: Session, case_id: str):
     """Persist source-backed relations after ingestion; safe to call repeatedly."""

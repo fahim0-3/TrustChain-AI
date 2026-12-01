@@ -21,6 +21,7 @@ from .storage import get_storage
 from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
+from .contradiction_engine import detect
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -126,7 +127,9 @@ def analyze(case_id: str):
     if case is None: raise HTTPException(404, "Case not found")
     fields: dict[str,list] = {}
     for c in case["claims"]: fields.setdefault(c["field_name"], []).append(c)
-    contradictions = [{"field": k, "type": "NUMERIC" if k == "amount" else "SEMANTIC", "evidence_ids": [c["evidence_id"] for c in v], "values": [c["value"] for c in v]} for k,v in fields.items() if k in {"amount","invoice_id","vendor","date"} and len({str(c["value"]).casefold() for c in v}) > 1]
+    with SessionLocal() as db:
+        contradictions = detect(case["claims"], repositories.prior_invoice_keys(db, case_id))
+        repositories.replace_contradictions(db, case_id, contradictions)
     missing = [x for x in ["amount","vendor","invoice_id"] if x not in fields]
     amounts = [float(c["value"]) for c in fields.get("amount",[]) if isinstance(c["value"], (int,float))]
     checks = []
