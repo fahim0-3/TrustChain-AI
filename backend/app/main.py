@@ -106,6 +106,7 @@ async def upload_document(case_id: str, file: UploadFile = File(...)):
     get_storage().put(doc["storage_key"], data, file.content_type)
     with SessionLocal() as db:
         repositories.save_document(db, case_id, doc); repositories.save_chunks(db, did, chunks, embeddings); repositories.save_claims(db, case_id, claims)
+        repositories.sync_evidence_relations(db, case_id)
         ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name}, db)
     return {"document": doc, "claims": claims, "chunk_count": len(chunks), "embedding_status": "complete" if embeddings else "unavailable"}
 
@@ -116,7 +117,7 @@ def add_structured(case_id: str, body: StructuredEvidence):
     eid = str(uuid.uuid4())
     for key, value in body.facts.items(): case["claims"].append({"evidence_id": eid, "field_name": key, "value": value, "document_id": None, "text_span": body.source_name, "extraction_confidence": 1.0, "entity_key": "structured"})
     with SessionLocal() as db:
-        repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": body.facts}, db)
+        repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); repositories.sync_evidence_relations(db, case_id); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": body.facts}, db)
     return {"evidence_id": eid}
 
 @app.post("/api/v1/cases/{case_id}/analyze")
@@ -180,6 +181,13 @@ def retrieve(case_id: str, q: str, limit: int = 8):
         lexical = repositories.lexical_retrieve(db, case_id, q, limit)
         vector = embed_texts([q])
         semantic = repositories.semantic_retrieve(db, case_id, vector[0], limit) if vector else []
+        related_ids = repositories.related_case_ids(db, case_id)
+        related = []
+        for related_id in related_ids[:10]:
+            prior_lexical = repositories.lexical_retrieve(db, related_id, q, 2)
+            prior_semantic = repositories.semantic_retrieve(db, related_id, vector[0], 2) if vector else []
+            related.extend({**hit, "related_case_id": related_id} for hit in fuse(prior_lexical, prior_semantic, 2))
+        related = sorted(related, key=lambda hit: (-hit["rrf_score"], hit["id"]))[:limit]
     hits = fuse(lexical, semantic, limit)
     policy_texts = [rule.key + " " + str(rule.condition) + " " + " ".join(rule.required_evidence) for rule in DEMO_POLICY.rules]
     policy_vectors = embed_texts(policy_texts) if vector else None
@@ -190,7 +198,7 @@ def retrieve(case_id: str, q: str, limit: int = 8):
         if lexical_match or similarity is not None and similarity >= 0.38:
             policy_hits.append({"policy_key": DEMO_POLICY.policy_key, "version": DEMO_POLICY.version, "rule": rule.key, "content_hash": DEMO_POLICY.content_hash, "lexical_match": lexical_match, "semantic_score": similarity})
     policy_hits.sort(key=lambda item: (not item["lexical_match"], -(item["semantic_score"] or 0)))
-    return {"query": q, "mode": "hybrid" if semantic else "lexical", "semantic_available": bool(semantic), "results": hits, "policies": policy_hits}
+    return {"query": q, "mode": "hybrid" if semantic else "lexical", "semantic_available": bool(semantic), "results": hits, "related_results": related, "policies": policy_hits}
 
 @app.get("/api/v1/cases/{case_id}/graph")
 def graph(case_id: str):
@@ -201,6 +209,7 @@ def graph(case_id: str):
     with SessionLocal() as db:
         chunks = repositories.load_chunks(db, case_id)
         entities = repositories.load_entities(db, case_id)
+        relations = repositories.load_relations(db, case_id)
     for chunk in chunks:
         nodes.append({"id":chunk["id"],"type":"Chunk","label":f"Page {chunk['page_number']}: {chunk['text'][:80]}","page":chunk["page_number"],"text":chunk["text"]})
         edges.append({"source":chunk["id"],"target":chunk["document_id"],"type":"DERIVED_FROM"})
@@ -219,6 +228,8 @@ def graph(case_id: str):
         for claim in c["claims"]:
             if (entity["entity_type"] == "VENDOR" and claim["field_name"] == "vendor" or entity["entity_type"] == "INVOICE" and claim["field_name"] == "invoice_id") and claim["value"] == entity["canonical_name"]:
                 edges.append({"source":claim["claim_id"],"target":entity["id"],"type":"ABOUT"})
+    if relations:
+        edges = relations + [edge for edge in edges if edge["type"] == "EVALUATED_BY"]
     projection = nx.DiGraph()
     for node in nodes: projection.add_node(node["id"], **{key: value for key, value in node.items() if key != "id"})
     for edge in edges: projection.add_edge(edge["source"], edge["target"], type=edge["type"])

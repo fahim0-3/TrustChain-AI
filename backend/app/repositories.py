@@ -2,7 +2,42 @@ import json
 import uuid
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, LedgerEvent
+from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent
+
+def sync_evidence_relations(db: Session, case_id: str):
+    """Persist source-backed relations after ingestion; safe to call repeatedly."""
+    documents = db.scalars(select(Document).where(Document.case_id == case_id)).all()
+    chunks = db.scalars(select(DocumentChunk).join(Document).where(Document.case_id == case_id)).all()
+    claims = db.scalars(select(Claim).where(Claim.case_id == case_id)).all()
+    entities = db.scalars(select(Entity).where(Entity.case_id == case_id)).all()
+    existing = {(r.source_id, r.target_id, r.relation_type) for r in db.scalars(select(EvidenceRelation).where(EvidenceRelation.case_id == case_id)).all()}
+    def add(source: str, target: str, kind: str, evidence: str, confidence: float = 1.0):
+        if (source, target, kind) not in existing:
+            db.add(EvidenceRelation(id=str(uuid.uuid4()), case_id=case_id, source_id=source, target_id=target, relation_type=kind, evidence_id=evidence, confidence=confidence))
+            existing.add((source, target, kind))
+    for document in documents:
+        add(case_id, document.id, "HAS_EVIDENCE", document.id)
+    for chunk in chunks:
+        add(chunk.id, chunk.document_id, "DERIVED_FROM", chunk.document_id, chunk.extraction_confidence)
+    for claim in claims:
+        locator = claim.source_locator_json
+        source = next((chunk.id for chunk in chunks if chunk.document_id == claim.document_id and chunk.page_number == locator.get("page") and locator.get("char_start") is not None and chunk.char_start <= locator["char_start"] and chunk.char_end >= locator.get("char_end", locator["char_start"])), claim.document_id or case_id)
+        add(claim.id, source, "DERIVED_FROM", locator.get("evidence_id", claim.id), claim.extraction_confidence)
+        for entity in entities:
+            field = "vendor" if entity.entity_type == "VENDOR" else "invoice_id" if entity.entity_type == "INVOICE" else None
+            if claim.field_name == field and claim.normalized_value_json.get("value") == entity.canonical_name:
+                add(claim.id, entity.id, "ABOUT", locator.get("evidence_id", claim.id), claim.extraction_confidence)
+    db.commit()
+
+def load_relations(db: Session, case_id: str) -> list[dict]:
+    return [{"source": r.source_id, "target": r.target_id, "type": r.relation_type, "evidence_id": r.evidence_id, "confidence": r.confidence} for r in db.scalars(select(EvidenceRelation).where(EvidenceRelation.case_id == case_id)).all()]
+
+def related_case_ids(db: Session, case_id: str) -> list[str]:
+    keys = {(entity.entity_type, entity.canonical_name) for entity in db.scalars(select(Entity).where(Entity.case_id == case_id)).all()}
+    if not keys:
+        return []
+    rows = db.scalars(select(Entity).where(Entity.case_id != case_id)).all()
+    return sorted({entity.case_id for entity in rows if (entity.entity_type, entity.canonical_name) in keys})
 
 def save_chunks(db: Session, document_id: str, chunks: list[dict], embeddings: list[list[float]] | None = None):
     for index, chunk in enumerate(chunks):
