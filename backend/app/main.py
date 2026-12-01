@@ -21,7 +21,7 @@ from .storage import get_storage
 from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
-from .decision_workflow import run_proposal, WORKFLOW_VERSION
+from .decision_workflow import run_decision, WORKFLOW_VERSION
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -124,7 +124,7 @@ def add_structured(case_id: str, body: StructuredEvidence):
 @app.post("/api/v1/cases/{case_id}/analyze")
 def analyze(case_id: str):
     try:
-        state = run_proposal(case_id, DEMO_POLICY)
+        state = run_decision(case_id, DEMO_POLICY)
     except LookupError as error:
         raise HTTPException(404, str(error)) from error
     case = state["case"]
@@ -132,10 +132,9 @@ def analyze(case_id: str):
     checks = state["policy_checks"]
     missing = state["missing_evidence"]
     proposal = state["proposal"]
-    rejected = any(check["action"] == "REJECT" for check in checks)
-    processing_pending = any(d["extraction_status"] != "complete" for d in case["documents"])
-    audit_verdict = "INSUFFICIENT"  # Independent auditor is added in commit 7.
-    decision = "REJECT" if rejected else "MANUAL_REVIEW"
+    audit = state["audit"]
+    breakdown = state["score_breakdown"]
+    decision = state["final_decision"]
     document_evidence = [{"evidence_id": d["id"], "filename": d["filename"], "sha256": d["sha256"], "extraction_status": d["extraction_status"]} for d in case["documents"]]
     did = str(uuid.uuid4())
     report = {
@@ -145,15 +144,17 @@ def analyze(case_id: str):
         "proposed_decision": proposal["decision"],
         "proposal": proposal,
         "workflow_stages": state["stages"],
-        "trust_score": 75 if missing or contradictions or processing_pending or audit_verdict != "AGREE" else 90,
-        "reasons": ["A configured policy rejected the claim." if rejected else "Independent audit is unavailable; manual review is required."],
+        "trust_score": breakdown["score"],
+        "score_breakdown": breakdown,
+        "reasons": state["reasons"],
         "evidence_used": proposal["evidence_ids"],
         "documents": document_evidence,
         "claim_count": len(case["claims"]),
         "contradictions": contradictions,
         "missing_evidence": missing,
         "policy_checks": checks,
-        "audit": {"verdict": audit_verdict, "findings": ["Independent auditor is not configured; conservative review applied."]},
+        "audit": audit,
+        "workflow_errors": state["errors"],
         "versions": {
             "workflow": WORKFLOW_VERSION,
             "policy_bundle": f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}",
@@ -164,6 +165,7 @@ def analyze(case_id: str):
     with SessionLocal() as db:
         report["ledger_event_hash"] = ledger_add("DECISION_RECORDED", did, report, db)
         repositories.save_decision(db, report)
+        repositories.save_audit(db, did, audit)
     return report
 
 @app.get("/api/v1/cases/{case_id}")
@@ -250,6 +252,11 @@ def decision(decision_id: str):
 
 @app.get("/api/v1/decisions/{decision_id}/export")
 def export(decision_id: str): return decision(decision_id)
+
+@app.get("/api/v1/decisions/{decision_id}/audit")
+def get_audit(decision_id: str):
+    report = decision(decision_id)
+    return report["audit"]
 
 @app.get("/api/v1/ledger/verify")
 def verify_ledger():

@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from app.decision_workflow import run_proposal
+from app.decision_workflow import run_decision
 from app.policy_config import load_bundle
 
 
@@ -27,9 +27,10 @@ class DecisionWorkflowTests(unittest.TestCase):
              patch("app.decision_workflow.repositories.load_case", return_value=case), \
              patch("app.decision_workflow.repositories.prior_invoice_keys", return_value=[]), \
              patch("app.decision_workflow.repositories.replace_contradictions") as save_contradictions, \
-             patch("app.decision_workflow.repositories.save_policy_checks") as save_checks:
-            state = run_proposal("case-1", BUNDLE)
-        self.assertEqual(state["stages"], ["load_evidence", "validate", "propose"])
+             patch("app.decision_workflow.repositories.save_policy_checks") as save_checks, \
+             patch("app.decision_workflow.repositories.source_reliability", return_value={}):
+            state = run_decision("case-1", BUNDLE)
+        self.assertEqual(state["stages"], ["load_evidence", "validate", "propose", "independent_audit", "calculate_score", "decision_gate"])
         save_contradictions.assert_called_once()
         save_checks.assert_called_once()
         return state
@@ -37,17 +38,30 @@ class DecisionWorkflowTests(unittest.TestCase):
     def test_complete_evidence_proposes_approval_with_sources(self):
         state = self.run_case(case_with(("amount", 100), ("vendor", "Acme"), ("invoice_id", "INV-1")))
         self.assertEqual(state["proposal"]["decision"], "APPROVE")
+        self.assertEqual(state["final_decision"], "APPROVE")
+        self.assertEqual(state["audit"]["verdict"], "AGREE")
+        self.assertEqual(state["score_breakdown"]["score"], 83.0)
         self.assertEqual(state["proposal"]["evidence_ids"], ["source-0", "source-1", "source-2"])
 
     def test_missing_evidence_proposes_review(self):
         state = self.run_case(case_with(("amount", 100)))
         self.assertEqual(state["proposal"]["decision"], "MANUAL_REVIEW")
+        self.assertEqual(state["final_decision"], "MANUAL_REVIEW")
         self.assertEqual(state["missing_evidence"], ["vendor", "invoice_id"])
 
     def test_policy_rejection_is_proposed(self):
         state = self.run_case(case_with(("amount", 100), ("vendor", "Acme"), ("invoice_id", "INV-1"), ("category", "prohibited")))
         self.assertEqual(state["proposal"]["decision"], "REJECT")
+        self.assertEqual(state["final_decision"], "REJECT")
         self.assertTrue(any(check["action"] == "REJECT" for check in state["policy_checks"]))
+
+    def test_auditor_failure_fails_closed(self):
+        case = case_with(("amount", 100), ("vendor", "Acme"), ("invoice_id", "INV-1"))
+        with patch("app.decision_workflow.audit_proposal", side_effect=RuntimeError("provider failed")):
+            state = self.run_case(case)
+        self.assertEqual(state["final_decision"], "MANUAL_REVIEW")
+        self.assertEqual(state["audit"]["verdict"], "INSUFFICIENT")
+        self.assertEqual(state["errors"], ["independent_audit_failed"])
 
     def test_unknown_case_stops_before_validation(self):
         session = MagicMock()
@@ -55,7 +69,7 @@ class DecisionWorkflowTests(unittest.TestCase):
              patch("app.decision_workflow.repositories.load_case", return_value=None), \
              patch("app.decision_workflow.repositories.replace_contradictions") as save_contradictions:
             with self.assertRaisesRegex(LookupError, "Case not found"):
-                run_proposal("missing", BUNDLE)
+                run_decision("missing", BUNDLE)
         save_contradictions.assert_not_called()
 
 

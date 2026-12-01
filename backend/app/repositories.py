@@ -2,7 +2,21 @@ import json
 import uuid
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation
+from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation, Audit, SourceReliability
+
+
+def source_reliability(db: Session, source_ids: set[str]) -> dict[str, float]:
+    if not source_ids:
+        return {}
+    rows = db.scalars(select(SourceReliability).where(SourceReliability.source_key.in_(source_ids))).all()
+    return {row.source_key: row.alpha / (row.alpha + row.beta) for row in rows if row.alpha + row.beta > 0}
+
+
+def save_audit(db: Session, decision_id: str, audit: dict) -> None:
+    db.add(Audit(id=str(uuid.uuid4()), decision_id=decision_id, verdict=audit["verdict"],
+                 findings_json=audit["findings"], cited_evidence_ids_json=audit["cited_evidence_ids"],
+                 auditor_version=audit["auditor_version"]))
+    db.commit()
 
 def save_policy_checks(db: Session, case_id: str, bundle, checks: list[dict]) -> None:
     policy = db.scalar(select(Policy).where(Policy.policy_key == bundle.policy_key, Policy.version == bundle.version, Policy.content_hash == bundle.content_hash))
@@ -124,7 +138,7 @@ def load_case(db: Session, case_id: str) -> dict | None:
     if row is None: return None
     docs = db.scalars(select(Document).where(Document.case_id == case_id)).all()
     claims = db.scalars(select(Claim).where(Claim.case_id == case_id)).all()
-    return {"id":row.id,"title":row.title,"claim_type":row.claim_type,"created_at":row.created_at.isoformat(),"documents":[{"id":d.id,"filename":d.filename,"mime_type":d.mime_type,"sha256":d.sha256,"size":d.metadata_json.get("size",0),"extraction_status":d.extraction_status} for d in docs],"claims":[{"claim_id":c.id,"evidence_id":c.source_locator_json.get("evidence_id", c.id),"field_name":c.field_name,"value":c.normalized_value_json.get("value"),"document_id":c.document_id,"page":c.source_locator_json.get("page"),"char_start":c.source_locator_json.get("char_start"),"char_end":c.source_locator_json.get("char_end"),"text_span":c.raw_text,"extraction_confidence":c.extraction_confidence,"entity_key":"persisted"} for c in claims]}
+    return {"id":row.id,"title":row.title,"claim_type":row.claim_type,"created_at":row.created_at.isoformat(),"documents":[{"id":d.id,"filename":d.filename,"mime_type":d.mime_type,"sha256":d.sha256,"size":d.metadata_json.get("size",0),"extraction_status":d.extraction_status} for d in docs],"claims":[{"claim_id":c.id,"evidence_id":c.source_locator_json.get("evidence_id", c.id),"field_name":c.field_name,"value":c.normalized_value_json.get("value"),"document_id":c.document_id,"page":c.source_locator_json.get("page"),"char_start":c.source_locator_json.get("char_start"),"char_end":c.source_locator_json.get("char_end"),"text_span":c.raw_text,"extraction_confidence":c.extraction_confidence,"verification_status":c.verification_status,"entity_key":"persisted"} for c in claims]}
 
 def save_decision(db: Session, report: dict):
     db.add(Decision(id=report["decision_id"], case_id=report["case_id"], decision=report["decision"], report_json=report, trust_score=report["trust_score"])); db.commit()

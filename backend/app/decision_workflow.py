@@ -1,4 +1,4 @@
-"""Bounded evidence-to-proposal graph. Final audit and gate are separate stages."""
+"""Bounded evidence-to-decision graph with independent audit and final gate."""
 from __future__ import annotations
 
 from typing import Any, TypedDict
@@ -10,8 +10,9 @@ from . import repositories
 from .contradiction_engine import detect
 from .policy_engine import evaluate
 from .policy_config import PolicyBundle
+from .decision_audit import audit_proposal, calculate_score, decision_gate
 
-WORKFLOW_VERSION = "decision-proposal-v1"
+WORKFLOW_VERSION = "decision-audit-v1"
 
 
 class DecisionState(TypedDict, total=False):
@@ -23,6 +24,11 @@ class DecisionState(TypedDict, total=False):
     proposal: dict[str, Any]
     stages: list[str]
     errors: list[str]
+    prior_invoices: list[dict]
+    audit: dict[str, Any]
+    score_breakdown: dict[str, Any]
+    final_decision: str
+    reasons: list[str]
 
 
 def create_workflow(bundle: PolicyBundle):
@@ -35,12 +41,14 @@ def create_workflow(bundle: PolicyBundle):
 
     def validate(state: DecisionState) -> dict:
         with SessionLocal() as db:
-            contradictions = detect(state["case"]["claims"], repositories.prior_invoice_keys(db, state["case_id"]))
+            prior_invoices = repositories.prior_invoice_keys(db, state["case_id"])
+            contradictions = detect(state["case"]["claims"], prior_invoices)
             repositories.replace_contradictions(db, state["case_id"], contradictions)
             checks = evaluate(bundle, state["case"]["claims"])
             repositories.save_policy_checks(db, state["case_id"], bundle, checks)
         missing = list(dict.fromkeys(field for check in checks for field in check["missing_evidence"]))
-        return {"contradictions": contradictions, "policy_checks": checks, "missing_evidence": missing, "stages": state["stages"] + ["validate"]}
+        return {"contradictions": contradictions, "policy_checks": checks, "missing_evidence": missing,
+                "prior_invoices": prior_invoices, "stages": state["stages"] + ["validate"]}
 
     def propose(state: DecisionState) -> dict:
         checks = state["policy_checks"]
@@ -58,16 +66,56 @@ def create_workflow(bundle: PolicyBundle):
         evidence_ids = list(dict.fromkeys([claim["evidence_id"] for claim in state["case"]["claims"]] + [doc["id"] for doc in documents]))
         return {"proposal": {"decision": recommendation, "rationale": rationale, "evidence_ids": evidence_ids, "proposal_source": "deterministic-fallback-v1"}, "stages": state["stages"] + ["propose"]}
 
+    def independent_audit(state: DecisionState) -> dict:
+        try:
+            audit = audit_proposal(state["case"], bundle, state["proposal"], state["policy_checks"],
+                                   state["contradictions"], state["prior_invoices"])
+            errors = state["errors"]
+        except Exception:
+            audit = {"verdict": "INSUFFICIENT", "findings": ["Independent audit failed; manual review required."],
+                     "reconstructed_decision": "MANUAL_REVIEW", "cited_evidence_ids": [],
+                     "auditor_version": "independent-auditor-v1"}
+            errors = state["errors"] + ["independent_audit_failed"]
+        return {"audit": audit, "errors": errors, "stages": state["stages"] + ["independent_audit"]}
+
+    def score(state: DecisionState) -> dict:
+        source_ids = {claim["evidence_id"] for claim in state["case"]["claims"]}
+        try:
+            with SessionLocal() as db:
+                reliability = repositories.source_reliability(db, source_ids)
+            breakdown = calculate_score(state["case"], bundle, state["policy_checks"],
+                                        state["contradictions"], state["audit"], reliability)
+            errors = state["errors"]
+        except Exception:
+            breakdown = {"score": 0.0, "components": {}, "weights": {}, "approve_threshold": 80.0,
+                         "version": "trust-score-v1", "interpretation": "score unavailable; manual review required"}
+            errors = state["errors"] + ["score_failed"]
+        return {"score_breakdown": breakdown, "errors": errors, "stages": state["stages"] + ["calculate_score"]}
+
+    def gate(state: DecisionState) -> dict:
+        if state["errors"]:
+            decision, reasons = "MANUAL_REVIEW", ["A decision processing step failed; manual review required."]
+        else:
+            decision, reasons = decision_gate(state["case"], state["policy_checks"],
+                                              state["contradictions"], state["audit"], state["score_breakdown"])
+        return {"final_decision": decision, "reasons": reasons, "stages": state["stages"] + ["decision_gate"]}
+
     graph = StateGraph(DecisionState)
     graph.add_node("load_evidence", load_evidence)
     graph.add_node("validate", validate)
     graph.add_node("propose", propose)
+    graph.add_node("independent_audit", independent_audit)
+    graph.add_node("calculate_score", score)
+    graph.add_node("decision_gate", gate)
     graph.add_edge(START, "load_evidence")
     graph.add_edge("load_evidence", "validate")
     graph.add_edge("validate", "propose")
-    graph.add_edge("propose", END)
+    graph.add_edge("propose", "independent_audit")
+    graph.add_edge("independent_audit", "calculate_score")
+    graph.add_edge("calculate_score", "decision_gate")
+    graph.add_edge("decision_gate", END)
     return graph.compile()
 
 
-def run_proposal(case_id: str, bundle: PolicyBundle) -> DecisionState:
-    return create_workflow(bundle).invoke({"case_id": case_id, "stages": [], "errors": []}, config={"recursion_limit": 8})
+def run_decision(case_id: str, bundle: PolicyBundle) -> DecisionState:
+    return create_workflow(bundle).invoke({"case_id": case_id, "stages": [], "errors": []}, config={"recursion_limit": 12})

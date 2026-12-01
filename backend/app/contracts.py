@@ -29,7 +29,12 @@ class DecisionReport(BaseModel):
     decision_id: str
     case_id: str
     decision: DecisionState
+    proposed_decision: DecisionState
+    proposal: dict[str, Any]
+    workflow_stages: list[str]
+    workflow_errors: list[str] = Field(default_factory=list)
     trust_score: float = Field(ge=0, le=100)
+    score_breakdown: dict[str, Any]
     reasons: list[str]
     evidence_used: list[str]
     contradictions: list[dict[str, Any]]
