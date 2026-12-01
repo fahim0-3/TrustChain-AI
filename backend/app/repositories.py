@@ -53,6 +53,20 @@ def load_attribution(db: Session, decision_id: str) -> list[dict]:
              "confidence": row.confidence, "rationale": row.rationale} for row in rows]
 
 
+def source_failure_contributors(db: Session, decision_id: str) -> set[str]:
+    rows = db.scalars(select(Attribution).where(
+        Attribution.decision_id == decision_id,
+        Attribution.category == "SOURCE",
+        Attribution.confidence >= 0.8,
+    )).all()
+    return {source for row in rows for source in row.contributors_json.get("items", [])}
+
+
+def new_source_failures(source_keys: list[str], already_attributed: set[str]) -> list[str]:
+    """Return each not-yet-penalized source once, preserving caller order."""
+    return list(dict.fromkeys(source for source in source_keys if source not in already_attributed))
+
+
 def update_source_reliability(db: Session, source_keys: list[str], is_failure: bool, reason: str) -> None:
     for source_key in source_keys:
         row = db.scalar(select(SourceReliability).where(SourceReliability.source_key == source_key))
@@ -213,7 +227,12 @@ def append_ledger(db: Session, event: dict):
 
 def read_ledger(db: Session) -> list[dict]:
     rows = db.scalars(select(LedgerEvent).order_by(LedgerEvent.sequence_no)).all()
-    return [{"sequence_no":r.sequence_no,"event_type":r.event_type,"entity_id":r.entity_id,"payload":json.loads(r.payload_canonical_json),"previous_hash":r.previous_hash,"event_hash":r.event_hash} for r in rows]
+    return [{"sequence_no":r.sequence_no,"event_type":r.event_type,"entity_id":r.entity_id,"payload":json.loads(r.payload_canonical_json),"previous_hash":r.previous_hash,"event_hash":r.event_hash,"created_at":r.created_at.isoformat()} for r in rows]
+
+def read_ledger_page(db: Session, limit: int = 50, offset: int = 0) -> list[dict]:
+    rows = db.scalars(select(LedgerEvent).order_by(LedgerEvent.sequence_no.desc()).limit(limit).offset(offset)).all()
+    return [{"sequence_no":r.sequence_no,"event_type":r.event_type,"entity_id":r.entity_id,
+             "previous_hash":r.previous_hash,"event_hash":r.event_hash,"created_at":r.created_at.isoformat()} for r in rows]
 
 def ledger_tip(db: Session):
     return db.scalar(select(func.max(LedgerEvent.sequence_no))) or 0

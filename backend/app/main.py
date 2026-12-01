@@ -30,6 +30,7 @@ from .contradiction_engine import detect
 from .policy_engine import evaluate
 from .decision_audit import audit_proposal, calculate_score, decision_gate
 from .currency import normalize_currency, parse_amount
+from .ledger import GENESIS_HASH, build_ledger_record, verify_ledger_events
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -92,7 +93,7 @@ async def security_middleware(request, call_next):
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://localhost:8001"
     return response
 DATA = Path(os.getenv("STORAGE_DIR", "backend/.data/uploads")); DATA.mkdir(parents=True, exist_ok=True)
-GENESIS = "0" * 64
+GENESIS = GENESIS_HASH
 POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "demo-expense.json"
 POLICY_DIR = POLICY_PATH.parent
 DEMO_POLICY = load_bundle(POLICY_PATH)
@@ -102,44 +103,88 @@ class CaseCreate(BaseModel):
     claim_type: str = "expense_reimbursement"
 
 class StructuredEvidence(BaseModel):
-    facts: dict[str, Any]
-    source_name: str = "structured payment record"
+    facts: dict[str, Any] = Field(min_length=1, max_length=20)
+    source_name: str = Field(default="structured payment record", min_length=1, max_length=160)
     currency: str | None = Field(default=None, min_length=3, max_length=3)
+
+
+STRUCTURED_FIELDS = {"amount", "payment_amount", "vendor", "invoice_id", "category",
+                     "date", "manager_approval", "payment_status"}
+
+
+def normalize_structured_facts(body: StructuredEvidence) -> tuple[dict[str, str], dict[str, str | None]]:
+    """Validate structured evidence and preserve monetary values as exact decimal strings."""
+    normalized_currency = normalize_currency(body.currency)
+    if body.currency and not normalized_currency:
+        raise ValueError("Currency must be a supported three-letter code or alias")
+    facts: dict[str, str] = {}
+    currencies: dict[str, str | None] = {}
+    for raw_key, raw_value in body.facts.items():
+        key = raw_key.strip().casefold()
+        if key not in STRUCTURED_FIELDS:
+            raise ValueError(f"Unsupported structured evidence field: {raw_key}")
+        if not isinstance(raw_value, (str, int, float, bool)) or raw_value is None:
+            raise ValueError(f"Evidence value for {key} must be a scalar")
+        value = str(raw_value).strip()
+        if not value or len(value) > 512:
+            raise ValueError(f"Evidence value for {key} must contain 1 to 512 characters")
+        if key in {"amount", "payment_amount"}:
+            if not isinstance(raw_value, str):
+                raise ValueError(f"Evidence value for {key} must be a decimal string")
+            amount, explicit_currency = parse_amount(value)
+            if explicit_currency and normalized_currency and explicit_currency != normalized_currency:
+                raise ValueError(f"Currency in {key} conflicts with the selected currency")
+            facts[key] = format(amount, "f")
+            currencies[key] = explicit_currency or normalized_currency
+        else:
+            facts[key] = value
+            currencies[key] = None
+    return facts, currencies
 
 
 class DemoLogin(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 def ledger_add(kind: str, entity_id: str, payload: dict[str, Any], db: Session) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     events = repositories.read_ledger(db)
     prev = events[-1]["event_hash"] if events else GENESIS
-    digest = hashlib.sha256(f"{prev}|{canonical}".encode()).hexdigest()
-    event = {"sequence_no": len(events)+1, "event_type": kind, "entity_id": entity_id, "payload": payload, "previous_hash": prev, "event_hash": digest}
+    sequence_no = len(events) + 1
+    ledger_record, digest = build_ledger_record(prev, sequence_no, kind, entity_id, payload)
+    event = {"sequence_no": sequence_no, "event_type": kind, "entity_id": entity_id,
+             "payload": ledger_record, "previous_hash": prev, "event_hash": digest}
     repositories.append_ledger(db, event)
     return digest
 
 def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str, Any]]:
-    patterns = {"amount": r"(?:total|amount|claim|paid|payment)\s*[:=]?\s*(?:INR|₹|Rs\.?|USD|\$)?\s*([\d,]+(?:\.\d{1,2})?)", "invoice_id": r"(?:invoice(?:\s*(?:no|number|#))?|inv)\s*[:#= -]*([A-Z0-9-]{3,})", "vendor": r"(?:vendor|supplier)\s*[:=]\s*([^\r\n,;]{2,80})", "category": r"category\s*[:=]\s*([^\r\n,;]{2,60})", "date": r"date\s*[:=]\s*(\d{4}-\d{2}-\d{2})"}
+    patterns = {"invoice_id": r"\b(?:invoice|inv)(?:\s*(?:id|no|number|#))?\s*[:#=]\s*([A-Z0-9-]{3,})", "vendor": r"(?:vendor|supplier)\s*[:=]\s*([^\r\n,;]{2,80})", "category": r"category\s*[:=]\s*([^\r\n,;]{2,60})", "date": r"date\s*[:=]\s*(\d{4}-\d{2}-\d{2})"}
     claims = []
-    # A leading digit is required: a comma after "amount" is not a number.
-    patterns["amount"] = r"(?:total|amount|claim|paid|payment)\s*[:=]?\s*(INR|₹|Rs\.?|USD|\$|EUR|€|GBP|£)?\s*(\d[\d,]*(?:\.\d{1,2})?)"
+    amount_pattern = r"\b(?P<label>payment(?:\s+amount)?|paid|total(?:\s+amount)?|claim(?:\s+amount)?|amount)\b\s*[:=]?\s*(?P<currency_before>INR|₹|Rs\.?|USD|\$|EUR|€|GBP|£)?\s*(?P<value>\d[\d,]*(?:\.\d{1,2})?)(?:\s*(?P<currency_after>INR|₹|Rs\.?|USD|\$|EUR|€|GBP|£))?"
     # Match a complete, labelled invoice ID; do not match "Inv" inside "Invoice".
     patterns["invoice_id"] = r"\b(?:invoice|inv)(?:\s*(?:id|no|number|#))?\s*[:#=]\s*([A-Z0-9-]{3,})"
     patterns["payment_status"] = r"\bpayment\s+status\s*[:=]\s*(paid|unpaid|pending)\b"
     patterns["manager_approval"] = r"\bmanager\s+approval\s*[:=]\s*(yes|no|approved|denied)\b"
     for field, pattern in patterns.items():
         for m in re.finditer(pattern, text, re.I):
-            value: Any = m.group(2).strip() if field == "amount" else m.group(1).strip()
-            currency = normalize_currency(m.group(1)) if field == "amount" else None
-            if field == "amount":
-                try:
-                    value = float(value.replace(",", ""))
-                except ValueError:
-                    continue
+            value: Any = m.group(1).strip()
+            currency = None
             if field == "manager_approval":
                 value = value.lower() in {"yes", "approved"}
             claims.append({"evidence_id": eid, "field_name": field, "value": value, "currency": currency, "document_id": eid, "page": page, "char_start": m.start(), "char_end": m.end(), "text_span": text[max(0,m.start()-50):m.end()+50], "extraction_confidence": .72, "entity_key": filename})
+    for match in re.finditer(amount_pattern, text, re.I):
+        try:
+            amount, _ = parse_amount(match.group("value"))
+        except ValueError:
+            continue
+        currency_before = normalize_currency(match.group("currency_before"))
+        currency_after = normalize_currency(match.group("currency_after"))
+        currency = currency_before or currency_after
+        if currency_before and currency_after and currency_before != currency_after:
+            currency = None
+        label = match.group("label").casefold()
+        field = "payment_amount" if label.startswith(("payment", "paid")) else "amount"
+        claims.append({"evidence_id": eid, "field_name": field, "value": format(amount, "f"), "currency": currency,
+            "document_id": eid, "page": page, "char_start": match.start(), "char_end": match.end(),
+            "text_span": text[max(0, match.start()-50):match.end()+50], "extraction_confidence": .72, "entity_key": filename})
     return claims
 
 @app.get("/health")
@@ -190,12 +235,16 @@ async def upload_document(case_id: str, file: UploadFile = File(...)):
 
 @app.post("/api/v1/cases/{case_id}/structured-evidence")
 def add_structured(case_id: str, body: StructuredEvidence):
+    try:
+        facts, currencies = normalize_structured_facts(body)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
     with SessionLocal() as db: case = repositories.load_case(db, case_id)
     if case is None: raise HTTPException(404, "Case not found")
     eid = str(uuid.uuid4())
-    for key, value in body.facts.items(): case["claims"].append({"evidence_id": eid, "field_name": key, "value": value, "currency": normalize_currency(body.currency) if key in {"amount", "payment_amount"} else None, "document_id": None, "text_span": body.source_name, "extraction_confidence": 1.0, "entity_key": "structured"})
+    for key, value in facts.items(): case["claims"].append({"evidence_id": eid, "field_name": key, "value": value, "currency": currencies[key], "document_id": None, "text_span": body.source_name, "extraction_confidence": 1.0, "entity_key": "structured"})
     with SessionLocal() as db:
-        repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); repositories.sync_evidence_relations(db, case_id); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": body.facts, "currency": normalize_currency(body.currency)}, db)
+        repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); repositories.sync_evidence_relations(db, case_id); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": facts, "currencies": currencies}, db)
     return {"evidence_id": eid}
 
 @app.post("/api/v1/cases/{case_id}/analyze")
@@ -246,6 +295,8 @@ def analyze(case_id: str):
             "policy_bundle": f"{bundle.policy_key}-{bundle.version}",
             "policy_hash": bundle.content_hash,
             "extractor": "regex-v1",
+            "proposal_provider": proposal.get("provider_id", "deterministic"),
+            "proposal_model": proposal.get("model_id", "none"),
         },
     }
     with SessionLocal() as db:
@@ -408,21 +459,28 @@ def attribute_outcome(decision_id: str, body: AttributionRequest):
         if any(evidence_id not in used_evidence for evidence_id in body.evidence):
             raise HTTPException(422, "Attribution evidence must cite evidence used by the decision")
         source_claim_ids = {claim["evidence_id"] for claim in repositories.load_case(db, row.case_id)["claims"]}
+        contributors = list(dict.fromkeys(body.contributors))
+        reliability_sources = []
         if body.category == "SOURCE":
-            if not set(body.contributors) <= source_claim_ids or not set(body.contributors) <= feedback_evidence:
+            if not set(contributors) <= source_claim_ids or not set(contributors) <= feedback_evidence:
                 raise HTTPException(422, "Source reliability changes require contributor IDs cited by verified feedback")
-        attribution = {"category": body.category, "contributors": body.contributors,
+            if body.confidence >= 0.8:
+                already_attributed = repositories.source_failure_contributors(db, decision_id)
+                reliability_sources = repositories.new_source_failures(contributors, already_attributed)
+                if not reliability_sources:
+                    raise HTTPException(409, "Source reliability failure was already attributed for these contributors")
+        attribution = {"category": body.category, "contributors": contributors,
                        "confidence": body.confidence, "rationale": body.rationale.strip(),
                        "evidence": body.evidence}
         attribution_id = repositories.save_attribution(db, decision_id, attribution)
-        reliability_updated = False
-        if body.category == "SOURCE" and body.confidence >= 0.8:
-            repositories.update_source_reliability(db, body.contributors, is_failure=True,
+        reliability_updated = bool(reliability_sources)
+        if reliability_updated:
+            repositories.update_source_reliability(db, reliability_sources, is_failure=True,
                                                    reason=f"Verified source failure attributed in decision {decision_id}")
-            reliability_updated = True
         ledger_add("ERROR_ATTRIBUTED", attribution_id, {
             "decision_id": decision_id, "category": body.category,
-            "contributors": body.contributors, "confidence": body.confidence,
+            "contributors": contributors, "reliability_sources": reliability_sources,
+            "confidence": body.confidence,
             "evidence": body.evidence, "reliability_updated": reliability_updated,
         }, db)
     return {"attribution_id": attribution_id, "decision_id": decision_id,
@@ -515,12 +573,16 @@ def get_replays(decision_id: str):
 @app.get("/api/v1/ledger/verify")
 def verify_ledger():
     with SessionLocal() as db: events = repositories.read_ledger(db)
-    prev = GENESIS
-    for e in events:
-        canonical = json.dumps(e["payload"],sort_keys=True,separators=(",",":"),ensure_ascii=False); expected = hashlib.sha256(f"{prev}|{canonical}".encode()).hexdigest()
-        if e["previous_hash"] != prev or e["event_hash"] != expected: return {"valid":False,"checked_events":e["sequence_no"]-1,"first_invalid":e["sequence_no"]}
-        prev = expected
-    return {"valid":True,"checked_events":len(events),"first_invalid":None}
+    return verify_ledger_events(events)
+
+@app.get("/api/v1/ledger/events")
+def get_ledger_events(limit: int = 50, offset: int = 0):
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(422, "Limit must be between 1 and 100 and offset cannot be negative")
+    with SessionLocal() as db:
+        events = repositories.read_ledger_page(db, limit, offset)
+        total = repositories.ledger_tip(db)
+    return {"events": events, "total": total, "integrity": verify_ledger()}
 
 @app.get("/api/v1/dashboard/metrics")
 def metrics():

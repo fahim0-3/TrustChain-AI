@@ -1,0 +1,63 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from app.proposal_provider import propose_with_provider
+
+
+CASE = {
+    "claims": [{"field_name": "amount", "value": "125.50", "currency": "INR", "evidence_id": "source-1"}],
+    "documents": [{"id": "document-1"}],
+}
+FALLBACK = {"decision": "APPROVE", "rationale": "Deterministic checks passed.",
+            "evidence_ids": ["source-1"], "proposal_source": "deterministic-fallback-v1"}
+CONFIG = {"LLM_PRIMARY_PROVIDER": "openai", "OPENAI_API_KEY": "test-key",
+          "LLM_MODEL": "test-model", "LLM_API_BASE_URL": "https://example.invalid/v1"}
+
+
+def provider_response(proposal):
+    payload = {"status": "completed", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": json.dumps(proposal)}]}]}
+    return io.BytesIO(json.dumps(payload).encode())
+
+
+class ProposalProviderTests(unittest.TestCase):
+    def test_unconfigured_provider_uses_deterministic_fallback(self):
+        with patch.dict("os.environ", {"LLM_PRIMARY_PROVIDER": "none"}, clear=False):
+            proposal = propose_with_provider(CASE, [], [], [], FALLBACK)
+        self.assertEqual(proposal["decision"], "APPROVE")
+        self.assertEqual(proposal["provider_id"], "deterministic")
+        self.assertEqual(proposal["provider_fallback_reason"], "provider_not_configured")
+
+    def test_openai_structured_proposal_is_accepted_with_case_citations(self):
+        output = {"decision": "APPROVE", "rationale": "Evidence supports the proposal.",
+                  "evidence_ids": ["source-1"]}
+        with patch.dict("os.environ", CONFIG, clear=False), \
+             patch("app.proposal_provider.urlopen", return_value=provider_response(output)) as request:
+            proposal = propose_with_provider(CASE, [], [], [], FALLBACK)
+        self.assertEqual(proposal["proposal_source"], "openai-responses")
+        self.assertEqual(proposal["provider_id"], "openai")
+        self.assertEqual(proposal["model_id"], "test-model")
+        self.assertIsNone(proposal["provider_fallback_reason"])
+        self.assertIn("/responses", request.call_args.args[0].full_url)
+
+    def test_invalid_or_out_of_case_citation_falls_back(self):
+        output = {"decision": "APPROVE", "rationale": "Unsupported.",
+                  "evidence_ids": ["invented-source"]}
+        with patch.dict("os.environ", CONFIG, clear=False), \
+             patch("app.proposal_provider.urlopen", return_value=provider_response(output)):
+            proposal = propose_with_provider(CASE, [], [], [], FALLBACK)
+        self.assertEqual(proposal["decision"], FALLBACK["decision"])
+        self.assertEqual(proposal["provider_fallback_reason"], "provider_unavailable_or_invalid_response")
+
+    def test_provider_timeout_falls_back_without_leaking_error_details(self):
+        with patch.dict("os.environ", CONFIG, clear=False), \
+             patch("app.proposal_provider.urlopen", side_effect=TimeoutError("sensitive detail")):
+            proposal = propose_with_provider(CASE, [], [], [], FALLBACK)
+        self.assertEqual(proposal["decision"], FALLBACK["decision"])
+        self.assertNotIn("sensitive detail", str(proposal))
+
+
+if __name__ == "__main__":
+    unittest.main()

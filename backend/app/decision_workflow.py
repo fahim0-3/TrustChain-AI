@@ -11,8 +11,9 @@ from .contradiction_engine import detect
 from .policy_engine import evaluate
 from .policy_config import PolicyBundle
 from .decision_audit import audit_proposal, calculate_score, decision_gate
+from .proposal_provider import propose_with_provider
 
-WORKFLOW_VERSION = "decision-audit-v1"
+WORKFLOW_VERSION = "decision-audit-v2"
 
 
 class DecisionState(TypedDict, total=False):
@@ -64,7 +65,11 @@ def create_workflow(bundle: PolicyBundle):
             recommendation = "APPROVE"
             rationale = "All available deterministic checks passed with sufficient extracted evidence."
         evidence_ids = list(dict.fromkeys([claim["evidence_id"] for claim in state["case"]["claims"]] + [doc["id"] for doc in documents]))
-        return {"proposal": {"decision": recommendation, "rationale": rationale, "evidence_ids": evidence_ids, "proposal_source": "deterministic-fallback-v1"}, "stages": state["stages"] + ["propose"]}
+        fallback = {"decision": recommendation, "rationale": rationale,
+                    "evidence_ids": evidence_ids, "proposal_source": "deterministic-fallback-v1"}
+        proposal = propose_with_provider(state["case"], checks, state["contradictions"],
+                                         state["missing_evidence"], fallback)
+        return {"proposal": proposal, "stages": state["stages"] + ["propose"]}
 
     def independent_audit(state: DecisionState) -> dict:
         try:

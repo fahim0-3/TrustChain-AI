@@ -29,15 +29,25 @@ type Report = {
   score_breakdown: {components: Record<string, number>; approve_threshold: number};
 };
 type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id: string};
-type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number} };
+type Attribution = {id: string; category: string; contributors: {items: string[]; evidence: string[]}; confidence: number; rationale: string};
+type LedgerEvent = {sequence_no: number; event_type: string; entity_id: string; previous_hash: string; event_hash: string; created_at: string};
+type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number; first_invalid?: number | null} };
 
 function App() {
+  const uploadInput = React.useRef<HTMLInputElement>(null);
   const [session, setSession] = React.useState(sessionStorage.getItem(sessionKey) || '');
   const [password, setPassword] = React.useState('');
+  const [activeView, setActiveView] = React.useState<'overview' | 'ledger'>('overview');
   const [loginError, setLoginError] = React.useState('');
   const [title, setTitle] = React.useState('');
   const [caseId, setCaseId] = React.useState('');
-  const [file, setFile] = React.useState<File | null>(null);
+  const [files, setFiles] = React.useState<File[]>([]);
+  const [paymentVendor, setPaymentVendor] = React.useState('');
+  const [paymentInvoiceId, setPaymentInvoiceId] = React.useState('');
+  const [paymentAmount, setPaymentAmount] = React.useState('');
+  const [paymentCurrency, setPaymentCurrency] = React.useState('INR');
+  const [paymentStatus, setPaymentStatus] = React.useState('');
+  const [progressStage, setProgressStage] = React.useState('');
   const [report, setReport] = React.useState<Report | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [notice, setNotice] = React.useState('');
@@ -47,6 +57,15 @@ function App() {
   const [selectedEvidence, setSelectedEvidence] = React.useState('');
   const [claims, setClaims] = React.useState<Claim[]>([]);
   const [verifiedDecision, setVerifiedDecision] = React.useState<Report['decision']>('APPROVE');
+  const [outcomeMatches, setOutcomeMatches] = React.useState<boolean | null>(null);
+  const [attributionCategory, setAttributionCategory] = React.useState('SOURCE');
+  const [attributionContributor, setAttributionContributor] = React.useState('');
+  const [attributionConfidence, setAttributionConfidence] = React.useState(0.85);
+  const [attributionRationale, setAttributionRationale] = React.useState('');
+  const [attributions, setAttributions] = React.useState<Attribution[]>([]);
+  const [ledgerEvents, setLedgerEvents] = React.useState<LedgerEvent[]>([]);
+  const [ledgerTotal, setLedgerTotal] = React.useState(0);
+  const [ledgerIntegrity, setLedgerIntegrity] = React.useState<Metrics['ledger'] | null>(null);
   const [replayClaimId, setReplayClaimId] = React.useState('');
   const [replayValue, setReplayValue] = React.useState('');
 
@@ -60,6 +79,25 @@ function App() {
     } catch { setHealthy(false); }
   }
   React.useEffect(() => { void refreshStatus(); }, []);
+
+  async function loadLedgerPage(offset: number, append = false) {
+    try {
+      const response = await apiFetch(`${API}/ledger/events?limit=50&offset=${offset}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not load audit ledger');
+      setLedgerEvents(current => append ? [...current, ...data.events] : data.events);
+      setLedgerTotal(data.total);
+      setLedgerIntegrity(data.integrity);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not load audit ledger.');
+    }
+  }
+
+  function showLedger() {
+    setActiveView('ledger');
+    setNotice('');
+    void loadLedgerPage(0);
+  }
 
   async function signIn(event: React.FormEvent) {
     event.preventDefault();
@@ -85,7 +123,17 @@ function App() {
   async function create() {
     setBusy(true);
     setNotice('');
+    setReport(null);
+    setGraph(null);
+    setClaims([]);
+    setCaseId('');
+    setSelectedEvidence('');
+    setOutcomeMatches(null);
+    setAttributions([]);
+    setAttributionRationale('');
+    setAttributionContributor('');
     try {
+      setProgressStage('Creating case…');
       const created = await apiFetch(`${API}/cases`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: title || 'Expense review' }),
@@ -93,7 +141,8 @@ function App() {
       if (!created.ok) throw new Error('Could not create case');
       const currentCase = await created.json();
       setCaseId(currentCase.id);
-      if (file) {
+      for (const [index, file] of files.entries()) {
+        setProgressStage(`Uploading document ${index + 1} of ${files.length}…`);
         const form = new FormData();
         form.append('file', file);
         const uploaded = await apiFetch(`${API}/cases/${currentCase.id}/documents`, { method: 'POST', body: form });
@@ -102,13 +151,41 @@ function App() {
           throw new Error(error.detail || 'Document upload failed');
         }
       }
+      const facts: Record<string, string> = {};
+      if (paymentVendor.trim()) facts.vendor = paymentVendor.trim();
+      if (paymentInvoiceId.trim()) facts.invoice_id = paymentInvoiceId.trim();
+      if (paymentAmount.trim()) facts.payment_amount = paymentAmount.trim();
+      if (paymentStatus) facts.payment_status = paymentStatus;
+      if (Object.keys(facts).length) {
+        setProgressStage('Adding structured payment evidence…');
+        const structured = await apiFetch(`${API}/cases/${currentCase.id}/structured-evidence`, {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({facts, source_name:'Structured payment record', currency:paymentCurrency}),
+        });
+        if (!structured.ok) {
+          const error = await structured.json();
+          throw new Error(error.detail || 'Could not add structured payment evidence');
+        }
+      }
+      setProgressStage('Analyzing evidence and policy…');
       const analyzed = await apiFetch(`${API}/cases/${currentCase.id}/analyze`, { method: 'POST' });
       if (!analyzed.ok) throw new Error('Analysis failed');
       const analyzedReport = await analyzed.json();
       setReport(analyzedReport);
       setVerifiedDecision(analyzedReport.decision);
+      setOutcomeMatches(null);
+      setAttributions([]);
+      setAttributionRationale('');
+      setProgressStage('Loading evidence and audit details…');
       const evidenceResponse = await apiFetch(`${API}/cases/${currentCase.id}/evidence`);
-      if (evidenceResponse.ok) setClaims((await evidenceResponse.json()).claims);
+      if (evidenceResponse.ok) {
+        const loadedClaims: Claim[] = (await evidenceResponse.json()).claims;
+        setClaims(loadedClaims);
+        setAttributionContributor(loadedClaims[0]?.evidence_id || '');
+      } else {
+        setClaims([]);
+        setAttributionContributor('');
+      }
       const graphResponse = await apiFetch(`${API}/cases/${currentCase.id}/graph`);
       if (graphResponse.ok) {
         const raw = await graphResponse.json();
@@ -121,11 +198,19 @@ function App() {
         });
         setGraph({nodes,edges:raw.edges.map((edge:{source:string;target:string;type:string},index:number) => ({id:`edge-${index}`,source:edge.source,target:edge.target,label:edge.type,style:{stroke:'#7b9d91'}}))});
       }
+      setFiles([]);
+      if (uploadInput.current) uploadInput.current.value = '';
+      setPaymentVendor('');
+      setPaymentInvoiceId('');
+      setPaymentAmount('');
+      setPaymentCurrency('INR');
+      setPaymentStatus('');
       await refreshStatus();
       setNotice('Analysis completed. Evidence remains linked to its source.');
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not reach the API.');
     } finally {
+      setProgressStage('');
       setBusy(false);
     }
   }
@@ -136,12 +221,34 @@ function App() {
     try {
       const response = await apiFetch(`${API}/decisions/${report.decision_id}/feedback`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({verified_decision:verifiedDecision, verified_by:'Workspace reviewer', note:'Verified in the TrustChain review workspace.', evidence:report.evidence_used.slice(0,1)}),
+        body: JSON.stringify({verified_decision:verifiedDecision, verified_by:'Workspace reviewer', note:'Verified in the TrustChain review workspace.', evidence:report.evidence_used}),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Could not record verified outcome');
+      setOutcomeMatches(data.matches_prediction);
       setNotice(`Verified outcome recorded. ${data.matches_prediction ? 'It matches' : 'It differs from'} the recorded decision.`);
+      await refreshStatus();
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not record feedback.'); }
+    finally { setBusy(false); }
+  }
+
+  async function submitAttribution(event: React.FormEvent) {
+    event.preventDefault();
+    if (!report || !attributionContributor || !attributionRationale.trim()) return;
+    setBusy(true);
+    try {
+      const response = await apiFetch(`${API}/decisions/${report.decision_id}/attribution`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({category:attributionCategory, contributors:[attributionContributor], confidence:attributionConfidence, rationale:attributionRationale.trim(), evidence:[attributionContributor]}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not record error attribution');
+      setAttributionRationale('');
+      const saved = await apiFetch(`${API}/decisions/${report.decision_id}/attribution`);
+      if (saved.ok) setAttributions(await saved.json());
+      setNotice(data.reliability_updated ? 'Attribution recorded and source reliability updated.' : 'Attribution recorded. Source reliability was not changed.');
+      await refreshStatus();
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not record error attribution.'); }
     finally { setBusy(false); }
   }
 
@@ -156,6 +263,7 @@ function App() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Could not run replay');
       setNotice(`Replay result: ${data.decision}. ${data.replay.change_detected ? 'The decision changed.' : 'The decision stayed the same.'}`);
+      await refreshStatus();
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not run replay.'); }
     finally { setBusy(false); }
   }
@@ -171,23 +279,27 @@ function App() {
   return <main>
     <aside>
       <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
-      <nav><a className="active"><Activity/> Overview</a><a><FilePlus2/> New decision</a><a><RefreshCw/> Audit ledger</a></nav>
+      <nav><button type="button" className={`nav-button ${activeView === 'overview' ? 'active' : ''}`} onClick={() => setActiveView('overview')}><Activity/> Overview</button><button type="button" className="nav-button" onClick={() => {setActiveView('overview'); document.getElementById('new-decision')?.scrollIntoView({behavior:'smooth'});}}><FilePlus2/> New decision</button><button type="button" className={`nav-button ${activeView === 'ledger' ? 'active' : ''}`} onClick={showLedger}><RefreshCw/> Audit ledger</button></nav>
       <div className="sidefoot">Evidence first. Decisions you can inspect.</div>
     </aside>
     <section className="content">
-      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>Decision intelligence</h1><p>Review expense claims against their evidence and policy.</p></div><div className="header-actions"><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span><button className="secondary-button" onClick={signOut}>Sign out</button></div></header>
+      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>{activeView === 'overview' ? 'Decision intelligence' : 'Audit ledger'}</h1><p>{activeView === 'overview' ? 'Review expense claims against their evidence and policy.' : 'Inspect the append-only event chain and verify its integrity.'}</p></div><div className="header-actions"><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span><button className="secondary-button" onClick={signOut}>Sign out</button></div></header>
+      {activeView === 'overview' ? <>
       <div className="metrics">
         <article><small>TOTAL DECISIONS</small><strong>{metrics?.total_decisions ?? '—'}</strong><span>Stored in this workspace</span></article>
         <article><small>TRUST SCORE</small><strong>{report ? `${report.trust_score}%` : '—'}</strong><span>Heuristic, not probability</span></article>
         <article><small>LEDGER INTEGRITY</small><strong className="green">{metrics ? (metrics.ledger.valid ? 'Verified' : 'Invalid') : 'Unavailable'}</strong><span>{metrics?.ledger.checked_events ?? 0} events checked</span></article>
       </div>
       <div className="grid">
-        <article className="panel">
+        <article className="panel" id="new-decision">
           <div className="panelhead"><div><small>START A REVIEW</small><h2>New decision</h2></div><FilePlus2/></div>
           <label>Case name<input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. March travel reimbursement"/></label>
-          <label>Evidence document<input type="file" accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={e => setFile(e.target.files?.[0] || null)}/></label>
-          <p className="hint">Text, CSV, JSON, PDFs, and images are extracted. Documents with unreadable text stay in review.</p>
-          <button disabled={busy} onClick={create}>{busy ? 'Analyzing…' : 'Create case & analyze'}</button>
+          <label>Evidence documents<input ref={uploadInput} type="file" multiple accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={e => setFiles(Array.from(e.target.files || []))}/></label>
+          {files.length > 0 && <p className="hint">{files.length} document{files.length === 1 ? '' : 's'} selected: {files.map(selected => selected.name).join(', ')}</p>}
+          <details className="structured-entry"><summary>Add structured payment record <span>(optional)</span></summary><div className="structured-grid"><label>Vendor<input value={paymentVendor} onChange={e => setPaymentVendor(e.target.value)} placeholder="e.g. Acme Services"/></label><label>Invoice ID<input value={paymentInvoiceId} onChange={e => setPaymentInvoiceId(e.target.value)} placeholder="e.g. INV-1042"/></label><label>Payment amount<input inputMode="decimal" value={paymentAmount} onChange={e => setPaymentAmount(e.target.value)} placeholder="e.g. 1250.00"/></label><label>Currency<select value={paymentCurrency} onChange={e => setPaymentCurrency(e.target.value)}><option value="INR">INR · Indian rupee</option><option value="USD">USD · US dollar</option><option value="EUR">EUR · Euro</option><option value="GBP">GBP · Pound sterling</option></select></label><label>Payment status<select value={paymentStatus} onChange={e => setPaymentStatus(e.target.value)}><option value="">Not provided</option><option value="paid">Paid</option><option value="pending">Pending</option><option value="unpaid">Unpaid</option></select></label></div></details>
+          <p className="hint">Upload several supported documents and optionally add a structured payment record. Unreadable documents stay in review.</p>
+          <button disabled={busy} onClick={create}>{busy ? 'Processing…' : 'Create case & analyze'}</button>
+          {progressStage && <p className="progress-status" role="status"><span className="progress-spinner"/>{progressStage}</p>}
           {notice && <p className="notice">{notice}</p>}
         </article>
         <article className="panel result">
@@ -209,12 +321,14 @@ function App() {
         </article>
       </div>
       {report && <article className="panel learning-panel"><div className="panelhead"><div><small>LEARNING & INVESTIGATION</small><h2>Verify and replay</h2></div><RefreshCw/></div>
-        <div className="learning-grid"><section><h3>Verified outcome</h3><label>Confirmed result<select value={verifiedDecision} onChange={event => setVerifiedDecision(event.target.value as Report['decision'])}><option value="APPROVE">Approve</option><option value="REJECT">Reject</option><option value="MANUAL_REVIEW">Manual review</option></select></label><button disabled={busy} onClick={submitFeedback}>Record verified outcome</button></section>
+        <div className="learning-grid"><section><h3>Verified outcome</h3><label>Confirmed result<select value={verifiedDecision} onChange={event => setVerifiedDecision(event.target.value as Report['decision'])}><option value="APPROVE">Approve</option><option value="REJECT">Reject</option><option value="MANUAL_REVIEW">Manual review</option></select></label><button disabled={busy || outcomeMatches !== null} onClick={submitFeedback}>{outcomeMatches === null ? 'Record verified outcome' : 'Outcome recorded'}</button>{outcomeMatches !== null && <p className="hint">{outcomeMatches ? 'Confirmed outcome matches the recorded decision.' : 'Confirmed outcome differs. Record an evidence-based error attribution below.'}</p>}</section>
         <section><h3>Counterfactual replay</h3><label>Claim to correct<select value={replayClaimId} onChange={event => setReplayClaimId(event.target.value)}><option value="">Select a claim</option>{claims.map(claim => <option key={claim.claim_id} value={claim.claim_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Corrected value<input value={replayValue} onChange={event => setReplayValue(event.target.value)} placeholder="Enter corrected evidence value"/></label><button disabled={busy || !replayClaimId || !replayValue.trim()} onClick={runReplay}>Run replay</button></section></div>
+        {outcomeMatches === false && <section className="attribution-workspace"><h3>Error attribution</h3><p className="hint">Link the decision error to cited evidence. Source reliability changes only for high-confidence source attributions.</p><form onSubmit={submitAttribution} className="attribution-form"><label>Failure category<select value={attributionCategory} onChange={event => setAttributionCategory(event.target.value)}><option value="SOURCE">Source reliability</option><option value="EXTRACTION">Extraction</option><option value="RETRIEVAL">Retrieval</option><option value="CONTRADICTION">Contradiction</option><option value="POLICY">Policy</option><option value="DECISION">Decision logic</option><option value="CALIBRATION">Calibration</option></select></label><label>Contributing claim<select required value={attributionContributor} onChange={event => setAttributionContributor(event.target.value)}><option value="">Select cited evidence</option>{claims.map(claim => <option key={claim.claim_id} value={claim.evidence_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Attribution confidence <span className="confidence-value">{Math.round(attributionConfidence * 100)}%</span><input type="range" min="0" max="1" step="0.05" value={attributionConfidence} onChange={event => setAttributionConfidence(Number(event.target.value))}/></label><label>Reason<textarea required minLength={1} maxLength={4000} value={attributionRationale} onChange={event => setAttributionRationale(event.target.value)} placeholder="Explain how the cited evidence contributed to the incorrect decision."/></label><button disabled={busy || !attributionContributor || !attributionRationale.trim()}>Save attribution</button></form>{attributions.length > 0 && <div className="attribution-list"><strong>Recorded attributions</strong>{attributions.map(item => <div key={item.id}><span>{item.category} · {Math.round(item.confidence * 100)}%</span><span>{item.contributors.items.join(', ')}</span><p>{item.rationale}</p></div>)}</div>}</section>}
         {notice && <p className="notice" role="status">{notice}</p>}
       </article>}
       {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a chunk or claim to inspect its source text.</p><div className="graph-canvas"><ReactFlow nodes={graph.nodes} edges={graph.edges} fitView onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
       <footer>Prototype · rules are deterministic · uploaded documents are treated as evidence only {caseId && <span>· Case {caseId.slice(0, 8)}</span>}</footer>
+      </> : <article className="panel ledger-panel"><div className="panelhead"><div><small>CHAIN INTEGRITY</small><h2>{ledgerIntegrity ? `${ledgerIntegrity.checked_events} events checked` : 'Checking ledger'}</h2></div><span className={`ledger-status ${ledgerIntegrity?.valid ? 'verified' : 'invalid'}`}>{ledgerIntegrity ? (ledgerIntegrity.valid ? 'Verified' : 'Invalid') : 'Loading'}</span></div>{ledgerIntegrity && !ledgerIntegrity.valid && <p className="ledger-warning">Ledger verification failed at event {ledgerIntegrity.first_invalid ?? 'unknown'}.</p>}{notice && <p className="notice" role="status">{notice}</p>}{ledgerEvents.length ? <div className="ledger-list">{ledgerEvents.map(event => <article key={event.sequence_no}><div className="ledger-event-heading"><strong>#{event.sequence_no} · {event.event_type.replaceAll('_', ' ')}</strong><time>{new Date(event.created_at).toLocaleString()}</time></div><dl><dt>Record</dt><dd>{event.entity_id}</dd><dt>Previous hash</dt><dd className="hash">{event.previous_hash}</dd><dt>Event hash</dt><dd className="hash">{event.event_hash}</dd></dl></article>)}</div> : <p className="muted">No ledger events are recorded yet.</p>}{ledgerEvents.length < ledgerTotal && <button className="load-older" type="button" onClick={() => void loadLedgerPage(ledgerEvents.length, true)}>Load older events</button>}</article>}
     </section>
   </main>;
 }
