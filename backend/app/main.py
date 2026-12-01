@@ -22,7 +22,10 @@ from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
 from .decision_workflow import run_decision, WORKFLOW_VERSION
-from .contracts import FeedbackRequest, AttributionRequest
+from .contracts import FeedbackRequest, AttributionRequest, ReplayRequest
+from .contradiction_engine import detect
+from .policy_engine import evaluate
+from .decision_audit import audit_proposal, calculate_score, decision_gate
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 import networkx as nx
@@ -342,6 +345,77 @@ def get_attribution(decision_id: str):
         if row is None:
             raise HTTPException(404, "Decision not found")
         return repositories.load_attribution(db, decision_id)
+
+@app.post("/api/v1/decisions/{decision_id}/replay")
+def replay_decision(decision_id: str, body: ReplayRequest):
+    with SessionLocal() as db:
+        original_row = db.get(DecisionRow, decision_id)
+        if original_row is None:
+            raise HTTPException(404, "Decision not found")
+        case = repositories.load_case(db, original_row.case_id)
+        prior_invoices = repositories.prior_invoice_keys(db, original_row.case_id)
+        reliability = repositories.source_reliability(db, {claim["evidence_id"] for claim in case["claims"]})
+    claims_by_id = {claim["claim_id"]: claim for claim in case["claims"]}
+    override_records = []
+    seen_overrides = set()
+    for override in body.overrides:
+        if override.claim_id in seen_overrides:
+            raise HTTPException(422, "A claim can be overridden only once per replay")
+        seen_overrides.add(override.claim_id)
+        claim = claims_by_id.get(override.claim_id)
+        if claim is None:
+            raise HTTPException(422, f"Claim {override.claim_id} is not part of the original case")
+        if set(override.normalized_value_json) != {"value"}:
+            raise HTTPException(422, "Each override must contain only a normalized value")
+        original_value = claim["value"]
+        claim["value"] = override.normalized_value_json["value"]
+        override_records.append({"claim_id": override.claim_id, "field_name": claim["field_name"],
+                                 "original_value": original_value,
+                                 "normalized_value_json": override.normalized_value_json})
+
+    checks = evaluate(DEMO_POLICY, case["claims"])
+    contradictions = detect(case["claims"], prior_invoices)
+    missing = list(dict.fromkeys(field for check in checks for field in check["missing_evidence"]))
+    processing_pending = any(doc["extraction_status"] != "complete" for doc in case["documents"])
+    if any(check["action"] == "REJECT" for check in checks):
+        proposed = "REJECT"
+    elif missing or contradictions or processing_pending or any(check["action"] == "MANUAL_REVIEW" for check in checks):
+        proposed = "MANUAL_REVIEW"
+    else:
+        proposed = "APPROVE"
+    proposal = {"decision": proposed, "rationale": "Counterfactual proposal from overridden evidence snapshot.",
+                "evidence_ids": list(dict.fromkeys([claim["evidence_id"] for claim in case["claims"]] + [doc["id"] for doc in case["documents"]])),
+                "proposal_source": "deterministic-replay-v1"}
+    audit = audit_proposal(case, DEMO_POLICY, proposal, checks, contradictions, prior_invoices)
+    breakdown = calculate_score(case, DEMO_POLICY, checks, contradictions, audit, reliability)
+    decision_value, reasons = decision_gate(case, checks, contradictions, audit, breakdown)
+    result_id = str(uuid.uuid4())
+    replay_id = str(uuid.uuid4())
+    changed = decision_value != original_row.decision
+    report = {
+        "decision_id": result_id, "case_id": original_row.case_id, "decision": decision_value,
+        "proposed_decision": proposed, "proposal": proposal, "workflow_stages": ["load_snapshot", "apply_overrides", "validate", "propose", "independent_audit", "calculate_score", "decision_gate"],
+        "trust_score": breakdown["score"], "score_breakdown": breakdown, "reasons": reasons,
+        "evidence_used": proposal["evidence_ids"], "contradictions": contradictions,
+        "missing_evidence": missing, "policy_checks": checks, "audit": audit,
+        "replay": {"replay_id": replay_id, "original_decision_id": decision_id, "overrides": override_records, "reason": body.reason, "change_detected": changed},
+        "versions": {"workflow": original_row.report_json.get("versions", {}).get("workflow", WORKFLOW_VERSION),
+                     "policy_bundle": f"{DEMO_POLICY.policy_key}-{DEMO_POLICY.version}",
+                     "policy_hash": DEMO_POLICY.content_hash, "extractor": "replay-snapshot"},
+    }
+    with SessionLocal() as db:
+        report["ledger_event_hash"] = ledger_add("DECISION_REPLAYED", result_id, report, db)
+        repositories.save_decision(db, report)
+        repositories.save_audit(db, result_id, audit)
+        repositories.save_replay(db, decision_id, override_records, result_id, changed, replay_id)
+    return report
+
+@app.get("/api/v1/decisions/{decision_id}/replays")
+def get_replays(decision_id: str):
+    with SessionLocal() as db:
+        if db.get(DecisionRow, decision_id) is None:
+            raise HTTPException(404, "Decision not found")
+        return repositories.load_replays(db, decision_id)
 
 @app.get("/api/v1/ledger/verify")
 def verify_ledger():

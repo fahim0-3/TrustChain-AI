@@ -2,7 +2,7 @@ import json
 import uuid
 from sqlalchemy import select, func, text
 from sqlalchemy.orm import Session
-from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation, Audit, SourceReliability, Outcome, Attribution
+from .models import Case, Claim, Decision, Document, DocumentChunk, Entity, EvidenceRelation, LedgerEvent, Contradiction, Policy, PolicyEvaluation, Audit, SourceReliability, Outcome, Attribution, Replay
 
 
 def source_reliability(db: Session, source_ids: set[str]) -> dict[str, float]:
@@ -65,6 +65,23 @@ def update_source_reliability(db: Session, source_keys: list[str], is_failure: b
             row.alpha += 1
         row.last_update_reason = reason
     db.commit()
+
+
+def save_replay(db: Session, original_id: str, overrides: list[dict], result_id: str,
+                changed: bool, replay_id: str | None = None) -> str:
+    replay_id = replay_id or str(uuid.uuid4())
+    db.add(Replay(id=replay_id, original_decision_id=original_id,
+                  overrides_json=overrides, result_decision_id=result_id,
+                  change_detected=changed))
+    db.commit()
+    return replay_id
+
+
+def load_replays(db: Session, original_id: str) -> list[dict]:
+    rows = db.scalars(select(Replay).where(Replay.original_decision_id == original_id).order_by(Replay.created_at)).all()
+    return [{"id": row.id, "original_decision_id": row.original_decision_id,
+             "overrides": row.overrides_json, "result_decision_id": row.result_decision_id,
+             "change_detected": row.change_detected, "created_at": row.created_at.isoformat()} for row in rows]
 
 def save_policy_checks(db: Session, case_id: str, bundle, checks: list[dict]) -> None:
     policy = db.scalar(select(Policy).where(Policy.policy_key == bundle.policy_key, Policy.version == bundle.version, Policy.content_hash == bundle.content_hash))

@@ -22,6 +22,8 @@ Phase 1 is complete as the foundation baseline: React/Vite with Tailwind and the
 
 For an incorrect verified outcome, `POST /api/v1/decisions/{id}/attribution` records an evidence-linked failure category and contributors. Source reliability changes only for `SOURCE` attributions with confidence at least 0.8, where each contributor is a claim source explicitly cited by the verified feedback. The Bayesian prior is alpha=9, beta=1; an attributed source failure increments beta once. `GET /api/v1/decisions/{id}/attribution` returns the saved attributions. This is an explicit reviewer attribution step; the system does not infer source blame from a decision mismatch alone.
 
+`POST /api/v1/decisions/{id}/replay` takes explicit claim-value overrides and a reason, clones the original persisted case in memory, and reruns the deterministic validation, audit, score, and gate. It saves a separate decision and replay record, leaving the original evidence and decision untouched. `GET /api/v1/decisions/{id}/replays` lists replay summaries. The demo currently pins to its configured JSON policy bundle; historical policy bundle loading is not yet available.
+
 No benchmark values are reported until measured against a frozen dataset.
 
 ## Phase 2 progress
