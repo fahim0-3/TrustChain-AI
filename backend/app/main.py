@@ -9,18 +9,20 @@ import time
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
-from .database import check_database, SessionLocal
+from sqlalchemy.engine import make_url
+from .database import DATABASE_URL, check_database, SessionLocal
 from . import repositories
 from .models import Case as CaseRow, Document as DocumentRow, LedgerEvent as LedgerEventRow
 from .models import Decision as DecisionRow, Audit as AuditRow, Outcome as OutcomeRow, Attribution as AttributionRow, Replay as ReplayRow
 from .models import EvidenceSource
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from .document_text import extract_pages, DocumentParsingError
 from .policy_config import load_bundle, resolve_bundle
 from .storage import get_storage
@@ -28,7 +30,7 @@ from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
 from .decision_workflow import run_decision, WORKFLOW_VERSION
-from .contracts import FeedbackRequest, AttributionRequest, ReplayRequest
+from .contracts import FeedbackRequest, AttributionRequest, ReplayRequest, ClaimVerificationRequest
 from .contradiction_engine import detect
 from .policy_engine import evaluate
 from .decision_audit import audit_proposal, calculate_score, decision_gate
@@ -38,14 +40,55 @@ from .graph_projection import build_case_graph
 from .observability import configure_logging, correlation_id_var, log_event
 from .dashboard import build_dashboard_metrics
 from .decision_snapshot import create_snapshot, load_snapshot
+from .review_queue import calculate_review_priority
 import numpy as np
 from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="TrustChain AI", version="0.1.0")
 configure_logging()
-app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_methods=["*"], allow_headers=["Authorization", "Content-Type"])
+app.add_middleware(CORSMiddleware, allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()], allow_methods=["GET", "POST", "OPTIONS"], allow_headers=["Authorization", "Content-Type"])
+APP_ENV = os.getenv("APP_ENV", "development").strip().casefold()
 DEMO_PASSWORD = os.getenv("APP_DEMO_PASSWORD", "local-demo-change-me")
 APP_SECRET = os.getenv("APP_SECRET", "local-only-change-this-secret-before-deployment")
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "10"))
+if not 1 <= MAX_UPLOAD_MB <= 100:
+    raise RuntimeError("MAX_UPLOAD_MB must be between 1 and 100")
+
+
+def validate_runtime_config(app_env: str, demo_password: str, app_secret: str,
+                            cors_origins: list[str], database_url: str | None = None,
+                            storage_backend: str = "local", storage_access_key: str = "",
+                            storage_secret_key: str = "") -> None:
+    """Refuse placeholder auth secrets and insecure browser origins in production."""
+    if app_env.casefold() not in {"prod", "production"}:
+        return
+    if demo_password == "local-demo-change-me" or len(demo_password) < 16:
+        raise RuntimeError("Production requires APP_DEMO_PASSWORD with at least 16 characters")
+    if app_secret == "local-only-change-this-secret-before-deployment" or len(app_secret) < 32:
+        raise RuntimeError("Production requires APP_SECRET with at least 32 characters")
+    if not cors_origins or any(origin == "*" or not origin.startswith("https://") for origin in cors_origins):
+        raise RuntimeError("Production CORS_ORIGINS must contain only HTTPS origins")
+    if database_url:
+        try:
+            database_password = make_url(database_url).password
+        except Exception as error:
+            raise RuntimeError("Production requires a valid DATABASE_URL") from error
+        if not database_password or database_password == "trustchain":
+            raise RuntimeError("Production requires a non-default PostgreSQL password")
+    if storage_backend.casefold() == "s3" and (
+        storage_access_key in {"", "trustchain"}
+        or storage_secret_key in {"", "trustchain-dev-only"}
+        or len(storage_secret_key) < 32
+    ):
+        raise RuntimeError("Production S3 storage requires non-default credentials and a 32-character secret")
+
+
+validate_runtime_config(APP_ENV, DEMO_PASSWORD, APP_SECRET,
+                        [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()],
+                        database_url=DATABASE_URL,
+                        storage_backend=os.getenv("OBJECT_STORAGE_BACKEND", "local"),
+                        storage_access_key=os.getenv("OBJECT_STORAGE_ACCESS_KEY", ""),
+                        storage_secret_key=os.getenv("OBJECT_STORAGE_SECRET_KEY", ""))
 SESSION_TTL_SECONDS = 8 * 60 * 60
 RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "120"))
 _request_times: dict[str, list[float]] = {}
@@ -106,7 +149,7 @@ async def security_middleware(request, call_next):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         if request.url.path.startswith("/docs") or request.url.path == "/":
-            response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://localhost:8001"
+            response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
         log_event(logging.INFO, "http.request.completed", method=request.method,
                   path=request.url.path, status_code=response.status_code,
                   duration_ms=round((time.perf_counter() - started_at) * 1000, 2))
@@ -118,7 +161,6 @@ async def security_middleware(request, call_next):
         raise
     finally:
         correlation_id_var.reset(context_token)
-DATA = Path(os.getenv("STORAGE_DIR", "backend/.data/uploads")); DATA.mkdir(parents=True, exist_ok=True)
 GENESIS = GENESIS_HASH
 POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "demo-expense.json"
 POLICY_DIR = POLICY_PATH.parent
@@ -138,6 +180,20 @@ class StructuredEvidence(BaseModel):
 class SourceCreate(BaseModel):
     reference: str = Field(min_length=1, max_length=160)
     display_name: str = Field(min_length=1, max_length=160)
+
+
+class ReviewUpdate(BaseModel):
+    status: Literal["OPEN", "IN_REVIEW", "RESOLVED"]
+    assigned_to: str | None = Field(default=None, max_length=120)
+    note: str = Field(default="", max_length=2000)
+
+    @model_validator(mode="after")
+    def normalize_review_fields(self):
+        self.assigned_to = self.assigned_to.strip() or None if self.assigned_to is not None else None
+        self.note = self.note.strip()
+        if self.status == "RESOLVED" and not self.note:
+            raise ValueError("Add a resolution note before closing this review")
+        return self
 
 
 @app.get("/api/v1/sources")
@@ -249,8 +305,21 @@ def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str,
 
 @app.get("/health")
 def health():
-    ready = check_database()
-    return {"status": "ok" if ready else "degraded", "storage": "local", "database": "ready" if ready else "unavailable"}
+    database_ready = check_database()
+    storage_backend = os.getenv("OBJECT_STORAGE_BACKEND", "local").strip().casefold()
+    try:
+        storage_ready = get_storage().check()
+    except Exception as error:
+        storage_ready = False
+        log_event(logging.WARNING, "health.storage_unavailable", backend=storage_backend,
+                  error_class=type(error).__name__)
+    ready = database_ready and storage_ready
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={"status": "ok" if ready else "degraded",
+                 "storage": {"backend": storage_backend, "ready": storage_ready},
+                 "database": "ready" if database_ready else "unavailable"},
+    )
 
 
 @app.post("/api/v1/auth/session")
@@ -275,8 +344,9 @@ async def upload_document(case_id: str, file: UploadFile = File(...), source_id:
             raise HTTPException(422, "Select a registered source")
     allowed = {"application/pdf", "image/png", "image/jpeg", "text/plain", "text/csv", "application/json"}
     if file.content_type not in allowed: raise HTTPException(415, "Unsupported file type")
-    data = await file.read(10 * 1024 * 1024 + 1)
-    if len(data) > 10 * 1024 * 1024: raise HTTPException(413, "File exceeds 10 MB limit")
+    max_upload_bytes = MAX_UPLOAD_MB * 1024 * 1024
+    data = await file.read(max_upload_bytes + 1)
+    if len(data) > max_upload_bytes: raise HTTPException(413, f"File exceeds {MAX_UPLOAD_MB} MB limit")
     if file.content_type == "application/pdf" and not data.startswith(b"%PDF-"): raise HTTPException(415, "Invalid PDF signature")
     if file.content_type == "image/png" and not data.startswith(b"\x89PNG\r\n\x1a\n"): raise HTTPException(415, "Invalid PNG signature")
     if file.content_type == "image/jpeg" and not data.startswith(b"\xff\xd8\xff"): raise HTTPException(415, "Invalid JPEG signature")
@@ -428,6 +498,81 @@ def get_case(case_id: str):
     if case is None: raise HTTPException(404, "Case not found")
     return case
 
+
+@app.get("/api/v1/reviews/queue")
+def review_queue():
+    """Return the latest decision for each case, ranked by recorded review risk."""
+    latest_decisions = select(
+        DecisionRow.id.label("decision_id"),
+        func.row_number().over(
+            partition_by=DecisionRow.case_id,
+            order_by=(DecisionRow.created_at.desc(), DecisionRow.id.desc()),
+        ).label("position"),
+    ).subquery()
+    with SessionLocal() as db:
+        rows = db.execute(
+            select(DecisionRow, CaseRow)
+            .join(latest_decisions, DecisionRow.id == latest_decisions.c.decision_id)
+            .join(CaseRow, CaseRow.id == DecisionRow.case_id)
+            .where(latest_decisions.c.position == 1)
+        ).all()
+
+    items = []
+    for decision_row, case_row in rows:
+        report = decision_row.report_json or {}
+        priority = calculate_review_priority(decision_row.decision, decision_row.trust_score, report)
+        items.append({
+            "case_id": case_row.id,
+            "case_title": case_row.title,
+            "decision_id": decision_row.id,
+            "decision": decision_row.decision,
+            "trust_score": decision_row.trust_score,
+            "created_at": decision_row.created_at.isoformat(),
+            "review_status": case_row.review_status,
+            "assigned_to": case_row.assigned_to,
+            "review_note": case_row.review_note,
+            "review_updated_at": case_row.review_updated_at.isoformat(),
+            "contradictions": [
+                {"type": item.get("type", "conflict"),
+                 "severity": item.get("severity", "unknown"),
+                 "status": item.get("status", "open"),
+                 "rationale": item.get("rationale", "")}
+                for item in report.get("contradictions", []) if isinstance(item, dict)
+            ],
+            **priority,
+        })
+    items.sort(key=lambda item: (-item["priority_score"], item["review_updated_at"], item["case_id"]))
+    counts = {status: sum(item["review_status"] == status for item in items)
+              for status in ("OPEN", "IN_REVIEW", "RESOLVED")}
+    return {"items": items, "total": len(items), "status_counts": counts}
+
+
+@app.post("/api/v1/cases/{case_id}/review")
+def update_case_review(case_id: str, body: ReviewUpdate):
+    with SessionLocal() as db:
+        case = db.get(CaseRow, case_id)
+        if case is None:
+            raise HTTPException(404, "Case not found")
+        previous = {"status": case.review_status, "assigned_to": case.assigned_to,
+                    "note": case.review_note}
+        changed = (case.review_status != body.status or case.assigned_to != body.assigned_to
+                   or case.review_note != body.note)
+        if changed:
+            case.review_status = body.status
+            case.assigned_to = body.assigned_to
+            case.review_note = body.note
+            case.review_updated_at = datetime.now(timezone.utc)
+            ledger_add("REVIEW_QUEUE_UPDATED", case_id, {
+                "case_id": case_id,
+                "previous": previous,
+                "review_status": case.review_status,
+                "assigned_to": case.assigned_to,
+                "review_note": case.review_note,
+            }, db)
+        return {"case_id": case.id, "review_status": case.review_status,
+                "assigned_to": case.assigned_to, "review_note": case.review_note,
+                "review_updated_at": case.review_updated_at.isoformat(), "changed": changed}
+
 @app.get("/api/v1/cases/{case_id}/evidence")
 def get_evidence(case_id: str):
     case = get_case(case_id)
@@ -435,6 +580,20 @@ def get_evidence(case_id: str):
         chunks = repositories.load_chunks(db, case_id)
         entities = repositories.load_entities(db, case_id)
     return {"documents": case["documents"], "chunks": chunks, "claims": case["claims"], "entities": entities}
+
+@app.post("/api/v1/cases/{case_id}/claims/{claim_id}/verification")
+def update_claim_verification(case_id: str, claim_id: str, body: ClaimVerificationRequest):
+    with SessionLocal() as db:
+        updated = repositories.update_claim_verification(db, case_id, claim_id, body.status)
+        if updated is None:
+            raise HTTPException(404, "Claim not found in this case")
+        ledger_add("CLAIM_VERIFICATION_RECORDED", claim_id, {
+            "case_id": case_id,
+            "evidence_id": updated["evidence_id"],
+            "verification_status": body.status,
+            "review_note": body.note.strip(),
+        }, db)
+    return updated
 
 @app.get("/api/v1/cases/{case_id}/retrieve")
 def retrieve(case_id: str, q: str, limit: int = 8):
@@ -516,6 +675,7 @@ def case_timeline(case_id: str):
         else:
             outcomes, attributions, replays = [], [], []
         event_ids = {case_id, *(item["id"] for item in case["documents"]),
+                     *(item["claim_id"] for item in case["claims"]),
                      *(item["evidence_id"] for item in case["claims"]), *decision_ids,
                      *(row.id for row in outcomes), *(row.id for row in attributions),
                      *(row.id for row in replays)}
@@ -739,6 +899,9 @@ def replay_decision(decision_id: str, body: ReplayRequest):
     audit = audit_proposal(case, bundle, proposal, checks, contradictions, prior_invoices)
     breakdown = calculate_score(case, bundle, checks, contradictions, audit, reliability)
     decision_value, reasons = decision_gate(case, checks, contradictions, audit, breakdown)
+    document_evidence = [{"evidence_id": document["id"], "filename": document["filename"],
+                          "sha256": document["sha256"], "extraction_status": document["extraction_status"]}
+                         for document in case["documents"]]
     result_id = str(uuid.uuid4())
     replay_id = str(uuid.uuid4())
     changed = decision_value != original_row.decision
@@ -746,7 +909,8 @@ def replay_decision(decision_id: str, body: ReplayRequest):
         "decision_id": result_id, "case_id": original_row.case_id, "decision": decision_value,
         "proposed_decision": proposed, "proposal": proposal, "workflow_stages": ["load_snapshot", "apply_overrides", "validate", "propose", "independent_audit", "calculate_score", "decision_gate"],
         "trust_score": breakdown["score"], "score_breakdown": breakdown, "reasons": reasons,
-        "evidence_used": proposal["evidence_ids"], "contradictions": contradictions,
+        "evidence_used": proposal["evidence_ids"], "documents": document_evidence,
+        "claim_count": len(case["claims"]), "contradictions": contradictions,
         "missing_evidence": missing, "policy_checks": checks, "audit": audit,
         "input_snapshot": create_snapshot(case, prior_invoices, reliability),
         "replay": {"replay_id": replay_id, "original_decision_id": decision_id, "overrides": override_records, "reason": body.reason, "change_detected": changed},

@@ -35,8 +35,13 @@ def audit_proposal(case: dict, bundle: PolicyBundle, proposal: dict,
 
     reject_checks = [check for check in checks if check["action"] == "REJECT"]
     missing = list(dict.fromkeys(field for check in checks for field in check["missing_evidence"]))
+    required_fields = {field for rule in bundle.rules for field in rule.required_evidence}
+    rejected_claims = [claim for claim in claims
+                       if claim["field_name"] in required_fields
+                       and claim.get("verification_status") == "rejected"]
     processing_pending = any(doc["extraction_status"] != "complete" for doc in case["documents"])
-    unresolved = bool(missing or contradictions or processing_pending or any(check["action"] == "MANUAL_REVIEW" for check in checks))
+    unresolved = bool(missing or contradictions or processing_pending or rejected_claims
+                      or any(check["action"] == "MANUAL_REVIEW" for check in checks))
     if reject_checks:
         reconstructed = "REJECT"
         required_ids = {eid for check in reject_checks for eid in check["evidence_ids"]}
@@ -56,6 +61,8 @@ def audit_proposal(case: dict, bundle: PolicyBundle, proposal: dict,
     elif reconstructed == "MANUAL_REVIEW":
         verdict = "INSUFFICIENT"
         findings.append("Evidence or processing is insufficient for an automatic decision.")
+        if rejected_claims:
+            findings.append("A reviewer rejected a claim required by the active policy.")
     else:
         verdict = "AGREE"
         findings.append("Independent source checks support the proposed decision.")
@@ -103,6 +110,8 @@ def decision_gate(case: dict, checks: list[dict], contradictions: list[dict],
         return "MANUAL_REVIEW", ["Document extraction is incomplete or failed."]
     if any(check["action"] == "REJECT" for check in checks):
         return "REJECT", ["A configured policy rejected the claim."]
+    if any(claim.get("verification_status") == "rejected" for claim in case["claims"]):
+        return "MANUAL_REVIEW", ["A reviewer rejected an evidence claim; correct or replace it before approval."]
     missing = [field for check in checks for field in check["missing_evidence"]]
     if missing or any(check["action"] == "MANUAL_REVIEW" for check in checks):
         return "MANUAL_REVIEW", ["Required evidence or a policy check needs review."]

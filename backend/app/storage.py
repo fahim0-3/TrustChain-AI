@@ -9,6 +9,7 @@ from typing import Protocol
 class ObjectStorage(Protocol):
     def put(self, key: str, data: bytes, content_type: str) -> None: ...
     def get(self, key: str) -> bytes: ...
+    def check(self) -> bool: ...
 
 
 class LocalStorage:
@@ -26,6 +27,9 @@ class LocalStorage:
 
     def get(self, key: str) -> bytes:
         return self._path(key).read_bytes()
+
+    def check(self) -> bool:
+        return self.root.is_dir() and os.access(self.root, os.R_OK | os.W_OK)
 
 
 class S3Storage:
@@ -53,6 +57,10 @@ class S3Storage:
 
     def get(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+
+    def check(self) -> bool:
+        self.client.head_bucket(Bucket=self.bucket)
+        return True
 
 
 def get_storage() -> ObjectStorage:

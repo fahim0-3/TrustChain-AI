@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, JSON
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, JSON, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from pgvector.sqlalchemy import Vector
@@ -14,6 +14,10 @@ class Case(Base):
     title: Mapped[str] = mapped_column(String(160))
     claim_type: Mapped[str] = mapped_column(String(80), default="expense_reimbursement")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    review_status: Mapped[str] = mapped_column(String(20), default="OPEN", server_default="OPEN", index=True)
+    assigned_to: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    review_note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    review_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, server_default=func.now())
     documents: Mapped[list["Document"]] = relationship(back_populates="case", cascade="all, delete-orphan")
     claims: Mapped[list["Claim"]] = relationship(back_populates="case", cascade="all, delete-orphan")
 

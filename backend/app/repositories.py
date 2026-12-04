@@ -253,6 +253,8 @@ def load_case(db: Session, case_id: str) -> dict | None:
     return {
         "id": row.id, "title": row.title, "claim_type": row.claim_type,
         "created_at": row.created_at.isoformat(),
+        "review_status": row.review_status, "assigned_to": row.assigned_to,
+        "review_note": row.review_note, "review_updated_at": row.review_updated_at.isoformat(),
         "documents": [{"id": d.id, "filename": d.filename, "mime_type": d.mime_type,
                        "sha256": d.sha256, "size": d.metadata_json.get("size", 0),
                        "extraction_status": d.extraction_status} for d in docs],
@@ -264,6 +266,24 @@ def load_case(db: Session, case_id: str) -> dict | None:
                     "char_end": c.source_locator_json.get("char_end"), "text_span": c.raw_text,
                     "extraction_confidence": c.extraction_confidence, "verification_status": c.verification_status,
                     "entity_key": "persisted"} for c in claims],
+    }
+
+
+def update_claim_verification(db: Session, case_id: str, claim_id: str, status: str) -> dict | None:
+    claim = db.scalar(select(Claim).where(Claim.case_id == case_id, Claim.id == claim_id))
+    if claim is None:
+        return None
+    claim.verification_status = status
+    db.flush()
+    return {
+        "claim_id": claim.id,
+        "case_id": claim.case_id,
+        "evidence_id": claim.source_locator_json.get("evidence_id", claim.id),
+        "field_name": claim.field_name,
+        "value": claim.normalized_value_json.get("value"),
+        "verification_status": claim.verification_status,
+        "text_span": claim.raw_text,
+        "page": claim.source_locator_json.get("page"),
     }
 
 def save_decision(db: Session, report: dict):

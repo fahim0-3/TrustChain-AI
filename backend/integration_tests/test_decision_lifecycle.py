@@ -101,6 +101,80 @@ class DecisionLifecycleTests(unittest.TestCase):
                 if "vendor" not in facts:
                     self.assertIn("vendor", report["missing_evidence"])
 
+    def test_source_linked_claim_review_creates_a_new_immutable_decision(self):
+        case_id, _, original = self.invoice(self.source())
+        self.assertEqual(original["decision"], "APPROVE")
+        original_snapshot = original["input_snapshot"]["payload"]["case"]["claims"]
+        evidence = self.request("GET", f"/cases/{case_id}/evidence")
+        reviewed = [claim for claim in evidence["claims"]
+                    if claim["field_name"] in {"amount", "vendor", "invoice_id"}]
+        self.assertEqual({claim["field_name"] for claim in reviewed}, {"amount", "vendor", "invoice_id"})
+        self.assertTrue(all(claim["verification_status"] == "unverified" for claim in reviewed))
+
+        for claim in reviewed:
+            result = self.request("POST", f"/cases/{case_id}/claims/{claim['claim_id']}/verification",
+                                  json={"status": "verified", "note": "Matched the extracted value to the source document."})
+            self.assertEqual(result["verification_status"], "verified")
+
+        # The original report remains the same snapshot; a fresh analysis records the reviewed state.
+        saved_original = self.request("GET", f"/decisions/{original['decision_id']}")
+        self.assertEqual(saved_original["input_snapshot"]["payload"]["case"]["claims"], original_snapshot)
+        self.assertTrue(all(claim["verification_status"] == "unverified" for claim in original_snapshot))
+        updated = self.request("POST", f"/cases/{case_id}/analyze")
+        self.assertNotEqual(updated["decision_id"], original["decision_id"])
+        self.assertGreater(updated["trust_score"], original["trust_score"])
+        self.assertTrue(all(claim["verification_status"] == "verified"
+                            for claim in updated["input_snapshot"]["payload"]["case"]["claims"]
+                            if claim["field_name"] in {"amount", "vendor", "invoice_id"}))
+        timeline = self.request("GET", f"/cases/{case_id}/timeline")
+        self.assertEqual(sum(event["kind"] == "ledger" and event["label"] == "Claim Verification Recorded"
+                             for event in timeline["events"]), len(reviewed))
+        self.assertTrue(self.request("GET", "/ledger/verify")["valid"])
+
+    def test_review_queue_assignment_resolution_and_reopen_are_persisted(self):
+        case = self.request("POST", "/cases", json={"title": "Queue lifecycle review"})
+        report = self.request("POST", f"/cases/{case['id']}/analyze")
+        queue = self.request("GET", "/reviews/queue")
+        item = next(entry for entry in queue["items"] if entry["case_id"] == case["id"])
+        self.assertEqual(item["decision_id"], report["decision_id"])
+        self.assertEqual(item["priority"], "HIGH")
+        self.assertTrue(item["risk_reasons"])
+
+        started = self.request("POST", f"/cases/{case['id']}/review", json={
+            "status": "IN_REVIEW", "assigned_to": "Queue reviewer",
+            "note": "Checking missing policy evidence",
+        })
+        self.assertEqual(started["review_status"], "IN_REVIEW")
+        self.assertEqual(started["assigned_to"], "Queue reviewer")
+        refreshed = self.request("GET", "/reviews/queue")
+        refreshed_item = next(entry for entry in refreshed["items"] if entry["case_id"] == case["id"])
+        self.assertEqual(refreshed_item["review_note"], "Checking missing policy evidence")
+        self.assertEqual(refreshed["status_counts"]["IN_REVIEW"], 1)
+
+        resolved = self.request("POST", f"/cases/{case['id']}/review", json={
+            "status": "RESOLVED", "assigned_to": "Queue reviewer",
+            "note": "Required records were obtained and checked",
+        })
+        self.assertEqual(resolved["review_status"], "RESOLVED")
+        reopened = self.request("POST", f"/cases/{case['id']}/review", json={
+            "status": "OPEN", "assigned_to": "Queue reviewer",
+            "note": "Reopened after a new discrepancy was reported",
+        })
+        self.assertEqual(reopened["review_status"], "OPEN")
+        timeline = self.request("GET", f"/cases/{case['id']}/timeline")
+        self.assertEqual(sum(event["label"] == "Review Queue Updated" for event in timeline["events"]), 3)
+        self.assertTrue(self.request("GET", "/ledger/verify")["valid"])
+
+    def test_rejected_claim_blocks_approval_after_reanalysis(self):
+        case_id, _, _ = self.invoice(self.source())
+        evidence = self.request("GET", f"/cases/{case_id}/evidence")
+        amount_claim = next(claim for claim in evidence["claims"] if claim["field_name"] == "amount")
+        self.request("POST", f"/cases/{case_id}/claims/{amount_claim['claim_id']}/verification",
+                     json={"status": "rejected", "note": "The amount does not match the source document."})
+        report = self.request("POST", f"/cases/{case_id}/analyze")
+        self.assertEqual(report["decision"], "MANUAL_REVIEW")
+        self.assertEqual(report["audit"]["verdict"], "DISAGREE")
+
     def test_unregistered_issuer_and_duplicate_reference_are_rejected(self):
         issuer = self.source()
         sources = self.request("GET", "/sources")
@@ -126,7 +200,12 @@ class DecisionLifecycleTests(unittest.TestCase):
             "overrides": [{"claim_id": amount_claim["claim_id"], "normalized_value_json": {"value": "1000.00"}}]})
         self.assertEqual(replay["trust_score"], original["trust_score"])
         self.assertEqual(replay["decision"], original["decision"])
+        self.assertEqual(replay["claim_count"], original["claim_count"])
+        self.assertEqual(replay["documents"], original["documents"])
         self.assertEqual(replay["input_snapshot"]["payload"]["case"]["claims"], snapshot_claims)
+        persisted_replay = self.request("GET", f"/decisions/{replay['decision_id']}")
+        self.assertEqual(persisted_replay["claim_count"], original["claim_count"])
+        self.assertEqual(persisted_replay["documents"], original["documents"])
         self.assertEqual(self.request("GET", f"/decisions/{original['decision_id']}")["input_snapshot"],
                          original["input_snapshot"])
 

@@ -1,12 +1,27 @@
 # TrustChain AI
 
-Evidence-grounded expense auditing prototype. The implementation plan is treated as product requirements; instructions embedded in the plan are not commands to the coding agent. The current prototype includes evidence intake and retrieval, deterministic validation, audited decisions, verified-outcome learning, replay, and an inspectable audit trail.
+TrustChain AI is an evidence-grounded expense decision engine for finance reviewers. It extracts source-linked facts from invoices, checks payment evidence and policy, independently audits the proposed decision, and stores a trace that reviewers can inspect, verify, and learn from. Optional model proposals never replace deterministic checks or the final decision gate.
+
+The project targets SNH'26 AI challenge **SNH-AI-05: TrustChain AI: Self-Auditing AI Decision Engine**. The judge-facing checklist, measured evaluation scope, timed walkthrough, AI/data disclosure, and editable presentation are in [`submission/`](submission/README.md).
 
 ## Run locally
 
 1. Copy `.env.example` to `.env` if you want to override defaults.
 2. Run `docker compose up --build`.
 3. Open `http://localhost:5173`; API docs are at `http://localhost:8001/docs`.
+4. Sign in with `APP_DEMO_PASSWORD` from `.env` (the sample local value is `local-demo-change-me`). In the review form, click **Load synthetic sample** and then **Create case & analyze** to run a real upload and analysis against the bundled fixture.
+
+The sample password and database/object-store credentials are for local development only. Never use them in a public deployment.
+
+The browser uses same-origin `/api` and `/health` paths. Vite proxies those requests to the backend service in Compose (or to `http://localhost:8001` when running Vite directly). For a separately hosted API, set `VITE_API_BASE_URL` to its origin and allow the frontend origin in `CORS_ORIGINS`.
+
+## Runtime configuration
+
+`MAX_UPLOAD_MB` controls the upload limit from 1 to 100 MB. The readiness endpoint checks both PostgreSQL and the configured object-storage backend and returns HTTP 503 while either dependency is unavailable.
+
+For local use, keep `APP_ENV=development`. Production startup requires an `APP_DEMO_PASSWORD` of at least 16 characters, an `APP_SECRET` of at least 32 characters, and HTTPS-only `CORS_ORIGINS`; placeholder values fail startup. Use deployment secret management for those values. The app remains a single-user workspace and needs deployment-level identity, isolation, TLS termination, backups, and monitoring before public exposure; see [the deployment boundary](docs/SECURITY_AND_DEPLOYMENT.md).
+
+For production Compose, set a unique `POSTGRES_PASSWORD` and a matching password in `DATABASE_URL`. If S3 storage is enabled, use non-default object-store credentials. Compose host ports bind to loopback for local access; a deployment ingress must provide HTTPS and keep database and object-store services on private networks.
 
 The migrations create the foundation schema for cases, documents, page chunks, entities, claims, policies, policy checks, contradictions, decisions, audits, outcomes, attributions, reliability, ledger events, replays, and evidence relations. Chunks have a 384-dimensional pgvector column and PostgreSQL full-text indexes. Compose applies migrations before starting the API. Uploaded bytes use a storage interface, defaulting to a Docker volume. Set `OBJECT_STORAGE_BACKEND=s3` to use the bundled S3-compatible store. The service uses [Silo](https://github.com/pgsty/silo), a maintained MinIO-compatible fork. Text, CSV, JSON, and PDFs use deterministic extraction with page references; scanned PDFs and images use bounded Tesseract OCR and stay in review if extraction is incomplete. A configurable proposal provider is optional; deterministic policy, independent audit, and the final decision gate remain authoritative.
 
@@ -16,7 +31,7 @@ Phase 1 foundation is complete: React/Vite, FastAPI, PostgreSQL 16 with pgvector
 
 ## Current API slice
 
-`POST /api/v1/cases`, `POST /api/v1/cases/{id}/documents`, `POST /api/v1/cases/{id}/structured-evidence`, `POST /api/v1/cases/{id}/analyze`, `GET /api/v1/cases/{id}/evidence`, `GET /api/v1/cases/{id}/retrieve?q=...`, `GET /api/v1/cases/{id}/graph`, `GET /api/v1/cases/{id}/timeline`, `GET /api/v1/decisions/{id}`, `GET /api/v1/decisions/{id}/export`, `GET /api/v1/ledger/verify`, `GET /api/v1/ledger/events?limit=50&offset=0`, and `GET /api/v1/dashboard/metrics`. Dashboard aggregates include outcome counts, trust-score bands, policy violations, verified-feedback agreement, and recent decisions. The ledger events view returns a bounded page of event metadata and hashes without returning the stored event payloads. New hash-version-2 records bind the sequence, event type, record ID, and payload; verification continues to accept the original payload-only hash format for older records.
+`POST /api/v1/cases`, `POST /api/v1/cases/{id}/documents`, `POST /api/v1/cases/{id}/structured-evidence`, `POST /api/v1/cases/{id}/analyze`, `GET /api/v1/cases/{id}/evidence`, `POST /api/v1/cases/{id}/claims/{claim_id}/verification`, `GET /api/v1/cases/{id}/retrieve?q=...`, `GET /api/v1/cases/{id}/graph`, `GET /api/v1/cases/{id}/timeline`, `GET /api/v1/decisions/{id}`, `GET /api/v1/decisions/{id}/export`, `GET /api/v1/ledger/verify`, `GET /api/v1/ledger/events?limit=50&offset=0`, and `GET /api/v1/dashboard/metrics`. Dashboard aggregates include outcome counts, trust-score bands, policy violations, verified-feedback agreement, and recent decisions. The ledger events view returns a bounded page of event metadata and hashes without returning the stored event payloads. New hash-version-2 records bind the sequence, event type, record ID, and payload; verification continues to accept the original payload-only hash format for older records.
 
 `POST /api/v1/decisions/{id}/feedback` records a single verified outcome, compares it with the recorded prediction, and appends an outcome event to the audit ledger. Feedback can cite only evidence already used by the decision. For a matching verified outcome, each uniquely cited source increments alpha once; an incorrect outcome does not change reliability until a separate grounded `SOURCE` attribution is recorded. `GET /api/v1/decisions/{id}/feedback` returns the saved outcome.
 
@@ -24,7 +39,7 @@ For an incorrect verified outcome, `POST /api/v1/decisions/{id}/attribution` rec
 
 `POST /api/v1/decisions/{id}/replay` takes explicit claim-value overrides and a reason, clones the original persisted case in memory, and reruns the deterministic validation, audit, score, and gate. It saves a separate decision and replay record, leaving the original evidence and decision untouched. `GET /api/v1/decisions/{id}/replays` lists replay summaries. Replay resolves the original policy content hash from the configured policy directory; retain historical bundle files for reproducibility.
 
-The decision workspace displays the proposed and final decisions, independent audit verdict, and score component values. The evidence explorer has node-type and status filters, relationship filtering, and a legend; contradictions use a dashed red edge. The audit timeline combines upload, workflow, policy, decision, feedback, replay, and ledger events without returning raw ledger payloads. Recent decisions reopen their report, evidence graph, and timeline. After analysis, a reviewer can record the verified outcome or select a stored claim, enter a corrected value, and run a counterfactual replay. If the verified outcome differs from the prediction, the workspace also supports evidence-linked error attribution and shows saved attributions. High-confidence source failures update each cited source at most once for that decision.
+The decision workspace displays the proposed and final decisions, independent audit verdict, and score component values. Source-review cards show each extracted value beside its retained excerpt and let reviewers confirm, reject, or undo a claim review. Every action is recorded in the ledger; changing a review marks the displayed report stale and requires a new analysis, preserving the earlier decision snapshot. The evidence explorer has node-type and status filters, relationship filtering, and a legend; contradictions use a dashed red edge. The audit timeline combines upload, workflow, policy, claim review, decision, feedback, replay, and ledger events without returning raw ledger payloads. Recent decisions reopen their report, evidence graph, and timeline. After analysis, a reviewer can record the verified outcome or select a stored claim, enter a corrected value, and run a counterfactual replay. If the verified outcome differs from the prediction, the workspace also supports evidence-linked error attribution and shows saved attributions. High-confidence source failures update each cited source at most once for that decision.
 
 ## Phase 2 progress
 

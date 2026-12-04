@@ -1,0 +1,69 @@
+# SNH'26 AI Track submission pack
+
+**Project:** TrustChain AI: Self-Auditing Expense Decision Engine  
+**Track:** Artificial Intelligence  
+**Challenge:** SNH-AI-05, TrustChain AI: Self-Auditing AI Decision Engine
+
+This folder packages the working application for review. It maps the published challenge and judging criteria to visible product behavior, source code, and reproducible checks. It does not promise a particular judge score.
+
+## Submission form copy
+
+**Problem statement**  
+Expense reviewers combine invoices, payment records, vendor history, and policy rules, but a final decision often does not make its evidence, uncertainty, conflicts, or later outcome easy to inspect. This makes approvals harder to review, reproduce, and learn from.
+
+**Proposed solution**  
+TrustChain AI extracts source-linked facts from expense documents, compares them with structured payment evidence and configured policy, detects conflicts and missing information, and produces an independently audited decision with a transparent heuristic score. Reviewers can compare extracted claims with source excerpts, record each verification action in the ledger, and create a new decision from reviewed evidence while preserving earlier snapshots. The application stores a machine-readable trace and evidence graph. Reviewers can also record a verified outcome, attribute an error to cited evidence, and replay the original decision against a corrected claim without changing the original record.
+
+**Target users**  
+Accounts-payable reviewers, finance operations, expense administrators, and internal auditors who need to explain and reproduce a reimbursement decision.
+
+**Technologies used**  
+React, TypeScript, Vite, FastAPI, Python, LangGraph, PostgreSQL, pgvector, SQLAlchemy, Alembic, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`), PyMuPDF, Tesseract OCR, React Flow, Docker Compose, and Nginx. An OpenAI Responses API proposal provider is optional; the default run uses the deterministic proposal path.
+
+**Project ID, registration ID, participant name, and submission links**  
+Fill these from the participant's official registration. Do not publish a private demo password, API key, or other secret in the submission form.
+
+## Published judging criteria
+
+| Criterion | Weight | Evidence reviewers can inspect |
+| --- | ---: | --- |
+| Technical implementation | 25% | Run the Docker Compose stack, upload a document, inspect the persisted report, graph, outcome, replay, export, and hash-checked ledger. See the [demo runbook](DEMO_RUNBOOK.md) and [architecture](ARCHITECTURE.md). |
+| Innovation and originality | 20% | The proposal is independently audited against source claims; the final gate remains deterministic; verified feedback and evidence-linked attribution affect future issuer reliability; replay uses an immutable input snapshot. |
+| Problem solving and impact | 20% | The workflow addresses explainability and reviewability for expense approvals. Impact claims are framed as intended value; no time-saved or real-world accuracy claim is made without field evidence. |
+| User experience | 15% | The responsive browser workspace supports document intake, a synthetic example, decision explanation, graph inspection, feedback, replay, and audit history. |
+| Scalability and feasibility | 10% | FastAPI, PostgreSQL/pgvector, migrations, S3-compatible storage, containerized deployment, readiness checks, and bounded extraction are implemented. The current single-operator access model is a disclosed limit. |
+| Presentation and demonstration | 10% | The editable deck follows the official slide order. The timed walkthrough stays within the submission form's five-minute video limit. |
+
+The percentages above come from the [official rules](https://snh.hiringspectov.com/rules/). The deck order and AI checklist follow the [official PPT format](https://snh.hiringspectov.com/submission/format/).
+
+## Reproduce the application demo
+
+1. Copy `.env.example` to `.env` if the local defaults are not already configured.
+2. Run `docker compose up --build` from the repository root and open `http://localhost:5173`.
+3. Sign in with the local `APP_DEMO_PASSWORD` from `.env` (`local-demo-change-me` when the sample configuration is used). This local value is development-only and must never be used for production.
+4. Click **Load synthetic sample**, then **Create case & analyze**. The browser uploads the fixture to the backend and runs the normal analysis flow; each load generates a unique invoice ID so earlier demo records cannot trigger a duplicate warning.
+5. Compare extracted claims with the displayed source excerpts. Confirm or flag them, then create a new decision to apply the review; the earlier snapshot stays preserved.
+6. Follow the [demo runbook](DEMO_RUNBOOK.md) to inspect the graph, trace, feedback, replay, and ledger.
+
+To exercise the same upload, analysis, source review, and reanalysis path without the browser, run `python submission/demo_smoke.py`. It reads `APP_DEMO_PASSWORD` from the process environment or local `.env`, never prints it, creates a persisted demo case, verifies the expected synthetic fields against the fixture, and prints measured runtime details. It needs the Compose application running. The generated case and ledger entries remain in the development database.
+
+## Reproducible evaluation
+
+Run `docker compose run --rm --no-deps backend python /app/evaluations/run.py`. On the checked-in `synthetic_v2.jsonl` set, the full deterministic gate matched all 100 expected labels: 26 APPROVE, 59 MANUAL_REVIEW, and 15 REJECT. Contradiction precision, recall, and F1 were each 1.00; policy-only accuracy was 0.73 and policy plus contradictions was 1.00. The measured citation-ID validity was 1.00 for the full deterministic configuration.
+
+These are results on a generated, rule-aligned synthetic fixture set. They do not measure real claim distributions, extraction quality, OpenAI model quality, calibrated probabilities, or production accuracy. The full gate also scored 1.00 on this same set, so the audit and confidence layers add traceability and fail-closed controls rather than a measured accuracy increase here. The evaluator's 0.04 ms median is the deterministic in-process fixture path only, not end-to-end request latency.
+
+One local authenticated smoke run on 5 December 2026 completed in 2.2 seconds. It included sign-in, case creation, upload and extraction, initial analysis, review of three expected synthetic claims against their fixture values, reanalysis, evidence graph, timeline, JSON export, and ledger verification. This is one observation on the demo host, not a benchmark or production latency claim. Re-run `python submission/demo_smoke.py` to measure the current machine.
+
+## AI, data, and authorship disclosure
+
+Read [AI and data disclosure](AI_AND_DATA_DISCLOSURE.md) before submitting. It distinguishes default deterministic behavior from optional model use, identifies the synthetic dataset, and marks participant-specific provenance details that only the participant can accurately complete.
+
+## Before submitting
+
+- Replace participant and project identifiers with official registration details.
+- Add the public source repository URL and a viewable Drive presentation/PDF link.
+- Record an original demo video of at most five minutes and confirm the link opens without access requests.
+- Fill in the participant's truthful project-origin, individual-work, and AI-assistance disclosure.
+- If enabling OpenAI, record the exact configured provider/model, representative token usage, and request latency from the actual run. The application does not currently persist provider token usage.
+- Keep synthetic benchmark claims scoped to the checked-in fixture set and identify the single-operator limitation during review.

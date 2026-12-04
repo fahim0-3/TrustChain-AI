@@ -2,11 +2,15 @@
 
 ## Local demo
 
-Run `docker compose up --build` from the repository root. The UI is at `http://localhost:5173`; API documentation is at `http://localhost:8001/docs`. Compose runs PostgreSQL with pgvector, the API, the Vite UI, and the S3-compatible object store. The default database and object-store credentials are development-only.
+Run `docker compose up --build` from the repository root. The UI is at `http://localhost:5173`; API documentation is at `http://localhost:8001/docs`. Compose runs PostgreSQL with pgvector, the API, a static Vite build served by Nginx, and the S3-compatible object store. The default database and object-store credentials are development-only.
 
 ## Deployment boundary
 
-This repository is a single-user hackathon prototype. The workspace requires a demo password for API routes and issues an eight-hour signed bearer session; `/health` and the sign-in endpoint remain public. The in-memory rate limit defaults to 120 API requests per minute per client address. Each response includes an `X-Correlation-ID`; structured JSON logs record request status, duration, and decision-workflow stage timings without logging request bodies, credentials, or document text. Set `LOG_LEVEL` to control the TrustChain logger. These controls are suitable for the local demonstration only: do not expose the APIs publicly. Before deployment, set strong `APP_DEMO_PASSWORD` and `APP_SECRET` values through environment secrets, configure a strict `CORS_ORIGINS` list, put the services behind HTTPS, restrict database and object-store network access, and back up both persistent volumes. Sessions and request limits are process-local, and multi-user case authorization is not implemented.
+For production Compose use, set APP_ENV=production, replace the demo password and signing secret, set a non-default PostgreSQL password in both POSTGRES_PASSWORD and DATABASE_URL, use HTTPS-only CORS_ORIGINS, and replace the default S3-compatible credentials when S3 storage is enabled. The API refuses to start with placeholder application or database credentials. Compose serves a static Vite build through Nginx and binds its host port to loopback; terminate TLS at the deployment ingress and keep database/object-store ports private.
+
+The frontend container reverse-proxies same-origin API and health requests to the backend. Configure VITE_API_BASE_URL only when the API is hosted separately; allow that exact HTTPS origin in CORS_ORIGINS. Vite's development server keeps a localhost proxy for local source editing.
+
+The application currently supports one shared workspace password and issues an eight-hour signed bearer session; `/health` and the sign-in endpoint remain public. The in-memory rate limit defaults to 120 API requests per minute per client address. Each response includes an `X-Correlation-ID`; structured JSON logs record request status, duration, and decision-workflow stage timings without logging request bodies, credentials, or document text. Set `LOG_LEVEL` to control the TrustChain logger. A controlled single-operator deployment can use the production configuration guard, HTTPS ingress, strict CORS, private database/object-store networking, and persistent-volume backups. Sessions and request limits are process-local. User accounts, roles, and per-user case authorization are not implemented, so this is not a multi-tenant service and should not be exposed as a public shared workspace.
 
 Uploaded content is treated as untrusted evidence; it is never executed. Upload size and page limits and content signatures are checked. The prompt-injection fixture demonstrates that instruction-like text is stored as document evidence, not application instructions. OCR and PDF parsing run in the API container, so production deployments should isolate those operations and apply CPU/memory limits. Avoid logging document contents or credentials. The decision and replay endpoints use deterministic policy logic and fail to review when critical audit/scoring paths fail.
 
@@ -16,12 +20,14 @@ GitHub Actions builds backend and frontend containers, runs backend unit tests a
 
 ## Demo walkthrough
 
-1. Create a case and upload `datasets/fixtures/invoice-valid.txt`; inspect the decision, audit verdict, score components, and evidence graph.
+1. In the review form, click **Load synthetic sample** and **Create case & analyze**. This loads `frontend/public/demo/invoice-valid.txt` and sends it through the real API; inspect the decision, audit verdict, score components, and evidence graph.
 2. Record a verified outcome through the workspace controls.
 3. Choose a claim, enter a corrected value, and run a replay; compare the result to the original.
 4. Export the report and check `/api/v1/ledger/verify` for ledger integrity.
 
-Use synthetic data only. The workspace reviewer identity is a demo placeholder, not authentication.
+Use synthetic data only. The workspace password protects one shared workspace; reviewer attribution uses a fixed workspace identity and does not represent separate user accounts.
+
+For a headless end-to-end API check, run `python submission/demo_smoke.py` after starting the Compose stack. It creates a persisted synthetic case and reports local workflow timing; it does not use canned API responses.
 
 ## Live provider verification
 

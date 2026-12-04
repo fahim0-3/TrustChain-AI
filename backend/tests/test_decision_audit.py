@@ -54,6 +54,19 @@ class DecisionAuditTests(unittest.TestCase):
         self.assertEqual(decision_gate(reject_case, reject_checks, [], {"verdict": "AGREE"}, score)[0], "MANUAL_REVIEW")
         self.assertEqual(decision_gate(self.case, self.checks, [], {"verdict": "DISAGREE"}, score)[0], "MANUAL_REVIEW")
 
+    def test_rejected_extracted_claim_requires_manual_review(self):
+        rejected = case_with(("amount", 100), ("vendor", "Acme"), ("invoice_id", "INV-1"))
+        rejected["claims"][0]["verification_status"] = "rejected"
+        checks = evaluate(BUNDLE, rejected["claims"])
+        proposal = {"decision": "APPROVE", "evidence_ids": ["source-0", "source-1", "source-2"]}
+        audit = audit_proposal(rejected, BUNDLE, proposal, checks, [], [])
+        score = calculate_score(rejected, BUNDLE, checks, [], audit)
+        decision, _ = decision_gate(rejected, checks, [], audit, score)
+        self.assertEqual(audit["verdict"], "DISAGREE")
+        self.assertTrue(any("Source evidence supports MANUAL_REVIEW" in finding
+                            for finding in audit["findings"]))
+        self.assertEqual(decision, "MANUAL_REVIEW")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi.testclient import TestClient
 
-from app.main import app, issue_session
+from app.main import app, issue_session, validate_runtime_config
 
 
 class ApiSecurityTests(unittest.TestCase):
@@ -20,10 +20,73 @@ class ApiSecurityTests(unittest.TestCase):
         UUID(response.headers["x-correlation-id"])
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
 
+    def test_claim_verification_route_requires_auth_and_rejects_unknown_status(self):
+        path = "/api/v1/cases/case-1/claims/claim-1/verification"
+        unauthorized = self.client.post(path, json={"status": "verified"})
+        self.assertEqual(unauthorized.status_code, 401)
+        invalid = self.client.post(path, headers={"Authorization": f"Bearer {issue_session()}"},
+                                   json={"status": "approved"})
+        self.assertEqual(invalid.status_code, 422)
+
+    def test_review_queue_requires_auth_and_rejects_invalid_review_updates(self):
+        queue = self.client.get("/api/v1/reviews/queue")
+        self.assertEqual(queue.status_code, 401)
+        headers = {"Authorization": f"Bearer {issue_session()}"}
+        invalid_status = self.client.post("/api/v1/cases/case-1/review", headers=headers,
+                                          json={"status": "CLOSED"})
+        missing_resolution_note = self.client.post(
+            "/api/v1/cases/case-1/review", headers=headers,
+            json={"status": "RESOLVED", "note": "   "},
+        )
+        self.assertEqual(invalid_status.status_code, 422)
+        self.assertEqual(missing_resolution_note.status_code, 422)
+
     def test_invalid_demo_password_is_rejected_and_correlated(self):
         response = self.client.post("/api/v1/auth/session", json={"password": "incorrect"})
         self.assertEqual(response.status_code, 401)
         UUID(response.headers["x-correlation-id"])
+
+    def test_production_config_rejects_placeholder_secrets_and_non_https_origins(self):
+        with self.assertRaisesRegex(RuntimeError, "APP_DEMO_PASSWORD"):
+            validate_runtime_config("production", "local-demo-change-me",
+                                    "a" * 40, ["https://workspace.example"])
+        with self.assertRaisesRegex(RuntimeError, "APP_SECRET"):
+            validate_runtime_config("prod", "strong-password-value",
+                                    "local-only-change-this-secret-before-deployment",
+                                    ["https://workspace.example"])
+        with self.assertRaisesRegex(RuntimeError, "HTTPS"):
+            validate_runtime_config("production", "strong-password-value",
+                                    "a" * 40, ["http://workspace.example"])
+        with self.assertRaisesRegex(RuntimeError, "PostgreSQL"):
+            validate_runtime_config("production", "strong-password-value", "a" * 40,
+                                    ["https://workspace.example"],
+                                    database_url="postgresql+psycopg://app:trustchain@db/trustchain")
+        with self.assertRaisesRegex(RuntimeError, "S3 storage"):
+            validate_runtime_config("production", "strong-password-value", "a" * 40,
+                                    ["https://workspace.example"],
+                                    database_url="postgresql+psycopg://app:strong-db-password@db/trustchain",
+                                    storage_backend="s3", storage_access_key="access-key",
+                                    storage_secret_key="short-secret")
+        validate_runtime_config("production", "strong-password-value", "a" * 40,
+                                ["https://workspace.example"],
+                                database_url="postgresql+psycopg://app:strong-db-password@db/trustchain")
+
+    def test_health_reports_database_and_configured_storage_readiness(self):
+        storage = SimpleNamespace(check=MagicMock(return_value=True))
+        with patch("app.main.check_database", return_value=True), \
+             patch("app.main.get_storage", return_value=storage):
+            response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "status": "ok", "storage": {"backend": "local", "ready": True},
+            "database": "ready",
+        })
+
+        with patch("app.main.check_database", return_value=True), \
+             patch("app.main.get_storage", side_effect=OSError("storage unavailable")):
+            response = self.client.get("/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["status"], "degraded")
 
     def test_upload_rejects_unsupported_media_type_before_storing(self):
         case = {"id": "case-1", "documents": [], "claims": []}
@@ -35,6 +98,18 @@ class ApiSecurityTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 415)
         self.assertEqual(response.json()["detail"], "Unsupported file type")
+
+    def test_upload_limit_uses_configured_megabytes(self):
+        case = {"id": "case-1", "documents": [], "claims": []}
+        with patch("app.main.MAX_UPLOAD_MB", 1), \
+             patch("app.main.repositories.load_case", return_value=case):
+            response = self.client.post(
+                "/api/v1/cases/case-1/documents",
+                headers={"Authorization": f"Bearer {issue_session()}"},
+                files={"file": ("large.txt", b"x" * (1024 * 1024 + 1), "text/plain")},
+            )
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(response.json()["detail"], "File exceeds 1 MB limit")
 
     def test_upload_rejects_pdf_with_invalid_signature(self):
         case = {"id": "case-1", "documents": [], "claims": []}

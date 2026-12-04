@@ -1,17 +1,24 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { ShieldCheck, FilePlus2, Activity, RefreshCw } from 'lucide-react';
+import { ShieldCheck, FilePlus2, Activity, RefreshCw, ClipboardList } from 'lucide-react';
 import { ReactFlow, Background, Controls, type Node, type Edge } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import './style.css';
 
-const API = 'http://localhost:8001/api/v1';
+const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+const API = `${API_ORIGIN}/api/v1`;
+const HEALTH_URL = `${API_ORIGIN}/health`;
 const sessionKey = 'trustchain-session';
-function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
+async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   const token = sessionStorage.getItem(sessionKey);
   if (token) headers.set('Authorization', `Bearer ${token}`);
-  return fetch(input, {...init, headers});
+  const response = await fetch(input, {...init, headers});
+  if (response.status === 401 && token) {
+    sessionStorage.removeItem(sessionKey);
+    window.dispatchEvent(new Event('trustchain:session-expired'));
+  }
+  return response;
 }
 type DocumentEvidence = { evidence_id: string; filename: string; extraction_status: string };
 type Report = {
@@ -27,12 +34,17 @@ type Report = {
   proposed_decision: string;
   audit: {verdict: string; findings: string[]};
   score_breakdown: {components: Record<string, number>; approve_threshold: number};
+  input_snapshot?: {payload?: {case?: {claims?: Claim[]}}};
 };
-type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id: string};
+type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id: string; verification_status: 'verified' | 'rejected' | 'unverified'; text_span?: string; page?: number};
 type RegisteredSource = {id:string;reference:string;display_name:string};
 type Attribution = {id: string; category: string; contributors: {items: string[]; evidence: string[]}; confidence: number; rationale: string};
 type LedgerEvent = {sequence_no: number; event_type: string; entity_id: string; previous_hash: string; event_hash: string; created_at: string};
 type DecisionSummary = {decision_id:string;case_id:string;case_title:string;decision:Report['decision'];trust_score:number;created_at:string};
+type ReviewStatus = 'OPEN' | 'IN_REVIEW' | 'RESOLVED';
+type ReviewDraft = {status:ReviewStatus;assigned_to:string;note:string};
+type ReviewQueueItem = DecisionSummary & {review_status:ReviewStatus;assigned_to:string|null;review_note:string;review_updated_at:string;priority_score:number;priority:'HIGH'|'MEDIUM'|'LOW';risk_reasons:string[];missing_evidence:string[];unresolved_contradictions:number;audit_verdict:string;contradictions:{type:string;severity:string;status:string;rationale:string}[]};
+type ReviewQueueData = {items:ReviewQueueItem[];total:number;status_counts:Record<ReviewStatus,number>};
 type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number; first_invalid?: number | null}; decision_counts:Record<string,number>; trust_score_distribution:Record<string,number>; policy_violations:number; feedback:{verified_outcomes:number;matched_predictions:number;accuracy_percent:number|null}; recent_decisions:DecisionSummary[] };
 type TimelineEvent = {id:string;occurred_at:string;kind:string;label:string;details:string|null;entity_id:string|null};
 
@@ -40,7 +52,7 @@ function App() {
   const uploadInput = React.useRef<HTMLInputElement>(null);
   const [session, setSession] = React.useState(sessionStorage.getItem(sessionKey) || '');
   const [password, setPassword] = React.useState('');
-  const [activeView, setActiveView] = React.useState<'overview' | 'ledger'>('overview');
+  const [activeView, setActiveView] = React.useState<'overview' | 'queue' | 'ledger'>('overview');
   const [loginError, setLoginError] = React.useState('');
   const [title, setTitle] = React.useState('');
   const [caseId, setCaseId] = React.useState('');
@@ -64,6 +76,8 @@ function App() {
   const [graph, setGraph] = React.useState<{nodes: Node[]; edges: Edge[]} | null>(null);
   const [selectedEvidence, setSelectedEvidence] = React.useState('');
   const [claims, setClaims] = React.useState<Claim[]>([]);
+  const [verificationChanged, setVerificationChanged] = React.useState(false);
+  const [verificationNotes, setVerificationNotes] = React.useState<Record<string,string>>({});
   const [verifiedDecision, setVerifiedDecision] = React.useState<Report['decision']>('APPROVE');
   const [outcomeMatches, setOutcomeMatches] = React.useState<boolean | null>(null);
   const [attributionCategory, setAttributionCategory] = React.useState('SOURCE');
@@ -74,6 +88,15 @@ function App() {
   const [ledgerEvents, setLedgerEvents] = React.useState<LedgerEvent[]>([]);
   const [ledgerTotal, setLedgerTotal] = React.useState(0);
   const [ledgerIntegrity, setLedgerIntegrity] = React.useState<Metrics['ledger'] | null>(null);
+  const [reviewQueue, setReviewQueue] = React.useState<ReviewQueueItem[]>([]);
+  const [reviewQueueTotal, setReviewQueueTotal] = React.useState(0);
+  const [reviewStatusCounts, setReviewStatusCounts] = React.useState<Record<ReviewStatus,number>>({OPEN:0,IN_REVIEW:0,RESOLVED:0});
+  const [reviewDrafts, setReviewDrafts] = React.useState<Record<string,ReviewDraft>>({});
+  const [reviewFilter, setReviewFilter] = React.useState<'ALL'|ReviewStatus>('ALL');
+  const [reviewQueueLoading, setReviewQueueLoading] = React.useState(false);
+  const [reviewQueueSaving, setReviewQueueSaving] = React.useState('');
+  const [reviewQueueError, setReviewQueueError] = React.useState('');
+  const [reviewQueueMessage, setReviewQueueMessage] = React.useState('');
   const [replayClaimId, setReplayClaimId] = React.useState('');
   const [replayValue, setReplayValue] = React.useState('');
   const [timeline, setTimeline] = React.useState<TimelineEvent[]>([]);
@@ -83,13 +106,23 @@ function App() {
   async function refreshStatus() {
     try {
       const [status, summary] = await Promise.all([
-        fetch('http://localhost:8001/health'), apiFetch(`${API}/dashboard/metrics`),
+        fetch(HEALTH_URL), apiFetch(`${API}/dashboard/metrics`),
       ]);
       if (status.ok) setHealthy((await status.json()).status === 'ok');
       if (summary.ok) setMetrics(await summary.json());
     } catch { setHealthy(false); }
   }
   React.useEffect(() => { void refreshStatus(); }, []);
+  React.useEffect(() => {
+    const onExpired = () => {
+      setSession('');
+      setReport(null);
+      setClaims([]);
+      setLoginError('Your session expired. Sign in again.');
+    };
+    window.addEventListener('trustchain:session-expired', onExpired);
+    return () => window.removeEventListener('trustchain:session-expired', onExpired);
+  }, []);
   React.useEffect(() => {
     if (!session) return;
     apiFetch(`${API}/sources`).then(async response => {
@@ -126,6 +159,72 @@ function App() {
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not load audit ledger.');
     }
+  }
+
+  async function loadReviewQueue() {
+    setReviewQueueLoading(true);
+    setReviewQueueError('');
+    setReviewQueueMessage('');
+    try {
+      const response = await apiFetch(`${API}/reviews/queue`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not load the review queue');
+      const queueData = data as ReviewQueueData;
+      setReviewQueue(queueData.items);
+      setReviewQueueTotal(queueData.total);
+      setReviewStatusCounts(queueData.status_counts);
+      setReviewDrafts(Object.fromEntries(queueData.items.map(item => [item.case_id, {
+        status:item.review_status, assigned_to:item.assigned_to || '', note:item.review_note || '',
+      }])));
+    } catch (error) {
+      setReviewQueueError(error instanceof Error ? error.message : 'Could not load the review queue.');
+    } finally { setReviewQueueLoading(false); }
+  }
+
+  function showReviewQueue() {
+    setActiveView('queue');
+    void loadReviewQueue();
+  }
+
+  function updateReviewDraft(caseId: string, update: Partial<ReviewDraft>) {
+    setReviewDrafts(current => {
+      const previous = current[caseId] || {status:'OPEN' as ReviewStatus,assigned_to:'',note:''};
+      return {...current,[caseId]:{...previous,...update}};
+    });
+  }
+
+  async function saveReview(event: React.FormEvent<HTMLFormElement>, item: ReviewQueueItem) {
+    event.preventDefault();
+    const draft = reviewDrafts[item.case_id] || {status:item.review_status,assigned_to:item.assigned_to || '',note:item.review_note || ''};
+    if (draft.status === 'RESOLVED' && !draft.note.trim()) {
+      setReviewQueueError('Add a resolution note before closing this review.');
+      return;
+    }
+    setReviewQueueSaving(item.case_id);
+    setReviewQueueError('');
+    setReviewQueueMessage('');
+    try {
+      const response = await apiFetch(`${API}/cases/${item.case_id}/review`, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({status:draft.status,assigned_to:draft.assigned_to.trim() || null,note:draft.note.trim()}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not update review');
+      const nextQueue = reviewQueue.map(entry => entry.case_id === item.case_id ? {
+        ...entry,review_status:data.review_status,assigned_to:data.assigned_to,
+        review_note:data.review_note,review_updated_at:data.review_updated_at,
+      } : entry);
+      setReviewQueue(nextQueue);
+      setReviewDrafts(current => ({...current,[item.case_id]:{
+        status:data.review_status,assigned_to:data.assigned_to || '',note:data.review_note || '',
+      }}));
+      setReviewStatusCounts({OPEN:nextQueue.filter(entry=>entry.review_status==='OPEN').length,
+        IN_REVIEW:nextQueue.filter(entry=>entry.review_status==='IN_REVIEW').length,
+        RESOLVED:nextQueue.filter(entry=>entry.review_status==='RESOLVED').length});
+      setReviewQueueMessage(data.changed ? 'Review update saved to the audit ledger.' : 'No review changes to save.');
+    } catch (error) {
+      setReviewQueueError(error instanceof Error ? error.message : 'Could not update review.');
+    } finally { setReviewQueueSaving(''); }
   }
 
   async function refreshGraph(currentCaseId: string) {
@@ -180,14 +279,41 @@ function App() {
     setClaims([]);
   }
 
+  async function loadSampleInvoice() {
+    setBusy(true);
+    setNotice('');
+    try {
+      const response = await fetch('/demo/invoice-valid.txt');
+      if (!response.ok) throw new Error('Could not load the synthetic demo invoice');
+      const contents = await response.text();
+      const uniqueInvoiceId = `INV-DEMO-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      setFiles([new File([contents.replace('INV-2026-001', uniqueInvoiceId)], 'synthetic-valid-invoice.txt', {type:'text/plain'})]);
+      setTitle('Demo · Example Office Supplies invoice');
+      setPaymentVendor('');
+      setPaymentInvoiceId('');
+      setPaymentAmount('');
+      setPaymentStatus('');
+      setPaymentSource('');
+      if (uploadInput.current) uploadInput.current.value = '';
+      setNotice('Synthetic invoice loaded. Create the case to send it through the real upload and analysis workflow.');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not load the synthetic demo invoice');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function create() {
     setBusy(true);
     setNotice('');
     setReport(null);
+    setVerificationChanged(false);
     setGraph(null);
     setClaims([]);
     setCaseId('');
     setSelectedEvidence('');
+    setGraphNodeFilter('all');
+    setGraphRelationFilter('all');
     setOutcomeMatches(null);
     setAttributions([]);
     setAttributionRationale('');
@@ -198,7 +324,10 @@ function App() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: title || 'Expense review' }),
       });
-      if (!created.ok) throw new Error('Could not create case');
+      if (!created.ok) {
+        const error = await created.json().catch(() => ({}));
+        throw new Error(error.detail || 'Could not create case');
+      }
       const currentCase = await created.json();
       setCaseId(currentCase.id);
       for (const [index, file] of files.entries()) {
@@ -230,9 +359,13 @@ function App() {
       }
       setProgressStage('Analyzing evidence and policy…');
       const analyzed = await apiFetch(`${API}/cases/${currentCase.id}/analyze`, { method: 'POST' });
-      if (!analyzed.ok) throw new Error('Analysis failed');
+      if (!analyzed.ok) {
+        const error = await analyzed.json().catch(() => ({}));
+        throw new Error(error.detail || 'Analysis failed');
+      }
       const analyzedReport = await analyzed.json();
       setReport(analyzedReport);
+      setVerificationChanged(false);
       setVerifiedDecision(analyzedReport.decision);
       setOutcomeMatches(null);
       setAttributions([]);
@@ -260,6 +393,69 @@ function App() {
       setNotice('Analysis completed. Evidence remains linked to its source.');
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not reach the API.');
+    } finally {
+      setProgressStage('');
+      setBusy(false);
+    }
+  }
+
+  function reportDiffersFromClaims(candidate: Claim[], currentReport: Report | null = report) {
+    const snapshotClaims = currentReport?.input_snapshot?.payload?.case?.claims;
+    if (!snapshotClaims?.length) return false;
+    const snapshotStatuses = new Map(snapshotClaims.map(claim => [claim.claim_id, claim.verification_status]));
+    return candidate.some(claim => snapshotStatuses.has(claim.claim_id)
+      && snapshotStatuses.get(claim.claim_id) !== claim.verification_status);
+  }
+
+  async function updateClaimVerification(claim: Claim, status: Claim['verification_status']) {
+    if (!caseId || claim.verification_status === status) return;
+    setBusy(true);
+    try {
+      const response = await apiFetch(`${API}/cases/${caseId}/claims/${claim.claim_id}/verification`, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({status, note:verificationNotes[claim.claim_id]?.trim() || ''}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not record the claim review');
+      const updatedClaims = claims.map(item => item.claim_id === claim.claim_id
+        ? {...item, verification_status:data.verification_status} : item);
+      setClaims(updatedClaims);
+      setVerificationChanged(reportDiffersFromClaims(updatedClaims));
+      await Promise.all([refreshGraph(caseId), refreshTimeline(caseId)]);
+      setNotice(status === 'verified'
+        ? 'Claim marked as matched to its source. Create a new decision to apply the review.'
+        : status === 'rejected'
+          ? 'Claim flagged as a source mismatch. Create a new decision to apply the review.'
+          : 'Claim returned to unreviewed. Create a new decision to apply the review.');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not record the claim review.');
+    } finally { setBusy(false); }
+  }
+
+  async function reanalyzeReviewedCase() {
+    if (!caseId || !verificationChanged) return;
+    setBusy(true);
+    setProgressStage('Creating a new decision from reviewed evidence…');
+    try {
+      const response = await apiFetch(`${API}/cases/${caseId}/analyze`, {method:'POST'});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not analyze reviewed evidence');
+      setReport(data);
+      setVerificationChanged(false);
+      setVerifiedDecision(data.decision);
+      setOutcomeMatches(null);
+      setAttributions([]);
+      setAttributionRationale('');
+      const evidenceResponse = await apiFetch(`${API}/cases/${caseId}/evidence`);
+      if (!evidenceResponse.ok) throw new Error('The new decision was saved, but its evidence could not be refreshed');
+      const loadedClaims: Claim[] = (await evidenceResponse.json()).claims;
+      setClaims(loadedClaims);
+      setAttributionContributor(loadedClaims[0]?.evidence_id || '');
+      setReplayClaimId(loadedClaims[0]?.claim_id || '');
+      await Promise.all([refreshGraph(caseId), refreshTimeline(caseId), refreshStatus()]);
+      setNotice(`New decision recorded: ${data.decision}. The earlier decision and its snapshot remain in history.`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not analyze reviewed evidence.');
     } finally {
       setProgressStage('');
       setBusy(false);
@@ -322,7 +518,28 @@ function App() {
     finally { setBusy(false); }
   }
 
+  async function downloadReport() {
+    if (!report) return;
+    try {
+      const response = await apiFetch(`${API}/decisions/${report.decision_id}/export`);
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.detail || 'Could not export the audit report');
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `trustchain-decision-${report.decision_id}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not export the audit report.');
+    }
+  }
+
   async function openDecision(summary: DecisionSummary) {
+    setActiveView('overview');
     setBusy(true);
     try {
       const response = await apiFetch(`${API}/decisions/${summary.decision_id}`);
@@ -333,12 +550,21 @@ function App() {
       setTitle(summary.case_title);
       setOutcomeMatches(null);
       setAttributions([]);
+      setSelectedEvidence('');
+      setGraphNodeFilter('all');
+      setGraphRelationFilter('all');
+      setReplayValue('');
       const [evidenceResponse, feedbackResponse, attributionResponse] = await Promise.all([
         apiFetch(`${API}/cases/${data.case_id}/evidence`),
         apiFetch(`${API}/decisions/${summary.decision_id}/feedback`),
         apiFetch(`${API}/decisions/${summary.decision_id}/attribution`),
       ]);
-      if (evidenceResponse.ok) setClaims((await evidenceResponse.json()).claims);
+      if (!evidenceResponse.ok) throw new Error('Could not load the decision evidence');
+      const evidenceData = await evidenceResponse.json();
+      setClaims(evidenceData.claims);
+      setVerificationChanged(reportDiffersFromClaims(evidenceData.claims, data));
+      setAttributionContributor(evidenceData.claims[0]?.evidence_id || '');
+      setReplayClaimId(evidenceData.claims[0]?.claim_id || '');
       if (feedbackResponse.ok) {
         const feedback = await feedbackResponse.json();
         if (feedback) {
@@ -355,9 +581,9 @@ function App() {
   }
 
   const pending = report?.documents?.filter(d => d.extraction_status !== 'complete').length ?? 0;
-  const graphNodeTypes = [...new Set(graph?.nodes.map(node => String(node.data.nodeType ?? 'Unknown')) ?? [])].sort();
-  const graphRelations = [...new Set(graph?.edges.map(edge => String(edge.label)) ?? [])].sort();
-  const graphStatuses = [...new Set(graph?.nodes.map(node => String(node.data.status ?? '')).filter(Boolean) ?? [])].sort();
+  const graphNodeTypes = Array.from(new Set<string>(graph?.nodes.map(node => String(node.data.nodeType ?? 'Unknown')) ?? [])).sort();
+  const graphRelations = Array.from(new Set<string>(graph?.edges.map(edge => String(edge.label ?? '')) ?? [])).sort();
+  const graphStatuses = Array.from(new Set<string>(graph?.nodes.map(node => String(node.data.status ?? '')).filter(Boolean) ?? [])).sort();
   const visibleGraphNodes = graph?.nodes.filter(node => graphNodeFilter === 'all'
     || graphNodeFilter.startsWith('status:') && node.data.status === graphNodeFilter.slice(7)
     || node.data.nodeType === graphNodeFilter) ?? [];
@@ -365,22 +591,47 @@ function App() {
   const visibleGraphEdges = graph?.edges.filter(edge =>
     (graphRelationFilter === 'all' || edge.label === graphRelationFilter)
     && visibleGraphNodeIds.has(edge.source) && visibleGraphNodeIds.has(edge.target)) ?? [];
+  const visibleReviewQueue = reviewQueue.filter(item => reviewFilter === 'ALL' || item.review_status === reviewFilter);
   if (!session) return <main className="auth-shell"><form className="auth-card" onSubmit={signIn}>
     <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
-    <h1>Workspace sign in</h1><p>Enter the local demo password to open this review workspace.</p>
-    <label>Demo password<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label>
+    <h1>Workspace sign in</h1><p>Enter the workspace password to open this review workspace.</p>
+    <label>Workspace password<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label>
     <button type="submit">Sign in</button>{loginError && <p role="alert" className="login-error">{loginError}</p>}
-    <small>For local demo use only. Configure the password in the project environment.</small>
+    <small>Workspace access is configured by the deployment administrator.</small>
   </form></main>;
   return <main>
     <aside>
       <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
-      <nav><button type="button" className={`nav-button ${activeView === 'overview' ? 'active' : ''}`} onClick={() => setActiveView('overview')}><Activity/> Overview</button><button type="button" className="nav-button" onClick={() => {setActiveView('overview'); document.getElementById('new-decision')?.scrollIntoView({behavior:'smooth'});}}><FilePlus2/> New decision</button><button type="button" className={`nav-button ${activeView === 'ledger' ? 'active' : ''}`} onClick={showLedger}><RefreshCw/> Audit ledger</button></nav>
+      <nav><button type="button" className={`nav-button ${activeView === 'overview' ? 'active' : ''}`} onClick={() => setActiveView('overview')}><Activity/> Overview</button><button type="button" className={`nav-button ${activeView === 'queue' ? 'active' : ''}`} onClick={showReviewQueue}><ClipboardList/> Review queue</button><button type="button" className="nav-button" onClick={() => {setActiveView('overview'); document.getElementById('new-decision')?.scrollIntoView({behavior:'smooth'});}}><FilePlus2/> New decision</button><button type="button" className={`nav-button ${activeView === 'ledger' ? 'active' : ''}`} onClick={showLedger}><RefreshCw/> Audit ledger</button></nav>
       <div className="sidefoot">Evidence first. Decisions you can inspect.</div>
     </aside>
     <section className="content">
-      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>{activeView === 'overview' ? 'Decision intelligence' : 'Audit ledger'}</h1><p>{activeView === 'overview' ? 'Review expense claims against their evidence and policy.' : 'Inspect the append-only event chain and verify its integrity.'}</p></div><div className="header-actions"><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span><button className="secondary-button" onClick={signOut}>Sign out</button></div></header>
-      {activeView === 'overview' ? <>
+      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>{activeView === 'overview' ? 'Decision intelligence' : activeView === 'queue' ? 'Prioritized review queue' : 'Audit ledger'}</h1><p>{activeView === 'overview' ? 'Review expense claims against their evidence and policy.' : activeView === 'queue' ? 'Work cases in risk order, with each ranking reason visible.' : 'Inspect the append-only event chain and verify its integrity.'}</p></div><div className="header-actions"><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span><button className="secondary-button" onClick={signOut}>Sign out</button></div></header>
+      {activeView === 'queue' ? <article className="panel review-queue-panel">
+        <div className="panelhead"><div><small>HUMAN REVIEW WORKLIST · {reviewQueueTotal} CASES</small><h2>Ranked by unresolved risk</h2></div><button type="button" className="secondary-button" disabled={reviewQueueLoading} onClick={() => void loadReviewQueue()}>{reviewQueueLoading ? 'Refreshing…' : 'Refresh queue'}</button></div>
+        <p className="hint">Priority reflects recorded missing evidence, unresolved conflicts, audit uncertainty, low trust scores, and incomplete extraction. It is a triage aid, not a fraud score.</p>
+        <div className="review-queue-filters" role="group" aria-label="Filter review queue">
+          {(['ALL','OPEN','IN_REVIEW','RESOLVED'] as const).map(status => <button type="button" key={status} className={reviewFilter===status?'selected':''} aria-pressed={reviewFilter===status} onClick={() => setReviewFilter(status)}>{status==='ALL'?'All':status==='IN_REVIEW'?'In review':status==='RESOLVED'?'Resolved':'Open'} <span>{status==='ALL'?reviewQueueTotal:reviewStatusCounts[status]}</span></button>)}
+        </div>
+        {reviewQueueError && <p className="queue-error" role="alert">{reviewQueueError}</p>}
+        {reviewQueueMessage && <p className="notice" role="status">{reviewQueueMessage}</p>}
+        {reviewQueueLoading && !reviewQueue.length ? <p className="muted" role="status">Loading review queue…</p> : reviewQueue.length === 0 ? <div className="queue-empty"><ClipboardList/><h2>No analyzed cases yet</h2><p>Cases appear here after a decision has been recorded.</p></div> : visibleReviewQueue.length === 0 ? <div className="queue-empty"><h2>No cases in this status</h2><p>Choose another status filter to see the rest of the worklist.</p></div> : <div className="review-queue-list">{visibleReviewQueue.map((item,index) => {
+          const draft = reviewDrafts[item.case_id] || {status:item.review_status,assigned_to:item.assigned_to || '',note:item.review_note || ''};
+          return <article className={`review-queue-card priority-${item.priority.toLowerCase()}`} key={item.case_id}>
+            <div className="review-card-heading"><div><span className={`priority-badge priority-${item.priority.toLowerCase()}`}>{item.priority} PRIORITY · {item.priority_score}</span><span className={`review-status-badge status-${item.review_status.toLowerCase()}`}>{item.review_status.replace('_',' ')}</span></div><button type="button" className="secondary-button" disabled={busy} onClick={() => void openDecision(item)}>Open case</button></div>
+            <div className="review-case-title"><h2>{item.case_title}</h2><span className={`decision ${item.decision}`}>{item.decision.replace('_',' ')}</span><span className="review-score">Trust {item.trust_score}%</span></div>
+            <small>Decision recorded {new Date(item.created_at).toLocaleString()}</small>
+            <div className="review-risk-block"><strong>Why it is ranked here</strong><ul>{item.risk_reasons.map((reason,reasonIndex)=><li key={`${item.case_id}-${reasonIndex}`}>{reason}</li>)}</ul><div className="review-risk-facts"><span>Missing evidence: {item.missing_evidence.length}</span><span>Unresolved conflicts: {item.unresolved_contradictions}</span><span>Audit: {item.audit_verdict.replace('_',' ')}</span></div></div>
+            <form className="review-update-form" onSubmit={event => void saveReview(event,item)}>
+              <label>Assignee label<input maxLength={120} value={draft.assigned_to} onChange={event=>updateReviewDraft(item.case_id,{assigned_to:event.target.value})} placeholder="e.g. Finance reviewer A"/></label>
+              <label>Review status<select value={draft.status} onChange={event=>updateReviewDraft(item.case_id,{status:event.target.value as ReviewStatus})}><option value="OPEN">Open</option><option value="IN_REVIEW">In review</option><option value="RESOLVED">Resolved</option></select></label>
+              <label className="review-note-field">Review or resolution note<textarea maxLength={2000} required={draft.status==='RESOLVED'} value={draft.note} onChange={event=>updateReviewDraft(item.case_id,{note:event.target.value})} placeholder={draft.status==='RESOLVED'?'Required: explain how this case was resolved.':'Add context for the next reviewer.'}/></label>
+              <p className="hint review-identity-note">Assignee is a workspace label. This deployment uses shared workspace sign-in and does not identify individual reviewers.</p>
+              <button type="submit" disabled={Boolean(reviewQueueSaving)}>{reviewQueueSaving===item.case_id?'Saving…':'Save review update'}</button>
+            </form>
+          </article>;
+        })}</div>}
+      </article> : activeView === 'overview' ? <>
       <div className="metrics">
         <article><small>TOTAL DECISIONS</small><strong>{metrics?.total_decisions ?? '—'}</strong><span>Stored in this workspace</span></article>
         <article><small>TRUST SCORE</small><strong>{report ? `${report.trust_score}%` : '—'}</strong><span>Heuristic, not probability</span></article>
@@ -388,15 +639,15 @@ function App() {
       </div>
       {metrics && <>
         <div className="dashboard-insights">
-          <article className="panel"><small>DECISION OUTCOMES</small><h2>Workspace results</h2>{Object.entries(metrics.decision_counts).map(([name,count]) => <div className="metric-row" key={name}><span>{name.replaceAll('_',' ')}</span><strong>{count}</strong><i className={name} style={{width:`${metrics.total_decisions ? Math.max(3, count / metrics.total_decisions * 100) : 0}%`}}/></div>)}</article>
-          <article className="panel"><small>TRUST DISTRIBUTION</small><h2>Decision scores</h2>{Object.entries(metrics.trust_score_distribution).map(([name,count]) => <div className="metric-row" key={name}><span>{name.replaceAll('_',' ')}</span><strong>{count}</strong><i style={{width:`${metrics.total_decisions ? Math.max(count ? 3 : 0, count / metrics.total_decisions * 100) : 0}%`}}/></div>)}</article>
+          <article className="panel"><small>DECISION OUTCOMES</small><h2>Workspace results</h2>{Object.entries(metrics.decision_counts).map(([name,count]) => <div className="metric-row" key={name}><span>{name.replaceAll('_',' ')}</span><strong>{count}</strong><i className={name} style={{width:`${metrics.total_decisions ? Math.max(3, Number(count) / metrics.total_decisions * 100) : 0}%`}}/></div>)}</article>
+          <article className="panel"><small>TRUST DISTRIBUTION</small><h2>Decision scores</h2>{Object.entries(metrics.trust_score_distribution).map(([name,count]) => <div className="metric-row" key={name}><span>{name.replaceAll('_',' ')}</span><strong>{count}</strong><i style={{width:`${metrics.total_decisions ? Math.max(Number(count) ? 3 : 0, Number(count) / metrics.total_decisions * 100) : 0}%`}}/></div>)}</article>
           <article className="panel"><small>CONTROL SIGNALS</small><h2>Review quality</h2><div className="signal-number">{metrics.policy_violations}</div><span>Configured policy violations</span><div className="signal-number">{metrics.feedback.accuracy_percent === null ? '—' : `${metrics.feedback.accuracy_percent}%`}</div><span>Verified outcome match · {metrics.feedback.verified_outcomes} outcomes</span></article>
         </div>
         <article className="panel recent-decisions"><div className="panelhead"><div><small>WORKSPACE HISTORY</small><h2>Recent decisions</h2></div></div>{metrics.recent_decisions.length ? <div className="recent-list">{metrics.recent_decisions.map(item => <button className="recent-item" key={item.decision_id} type="button" disabled={busy} onClick={() => void openDecision(item)}><span><strong>{item.case_title}</strong><small>{new Date(item.created_at).toLocaleString()}</small></span><span className={`decision ${item.decision}`}>{item.decision.replace('_',' ')}</span><span>{item.trust_score}%</span></button>)}</div> : <p className="muted">No decisions have been recorded yet.</p>}</article>
       </>}
       <div className="grid">
         <article className="panel" id="new-decision">
-          <div className="panelhead"><div><small>START A REVIEW</small><h2>New decision</h2></div><FilePlus2/></div>
+          <div className="panelhead"><div><small>START A REVIEW</small><h2>New decision</h2></div><button type="button" className="sample-load-button" disabled={busy} onClick={() => void loadSampleInvoice()}>Load synthetic sample</button></div>
           <label>Case name<input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. March travel reimbursement"/></label>
           <label>Evidence documents<input ref={uploadInput} type="file" multiple accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={e => setFiles(Array.from(e.target.files || []))}/></label>
           <label>Document issuer<select value={documentSource} onChange={e => setDocumentSource(e.target.value)}><option value="">Unregistered · this upload only</option>{sources.map(source => <option key={source.id} value={source.id}>{source.display_name} · {source.reference}</option>)}</select></label>
@@ -415,7 +666,7 @@ function App() {
           {report ? <>
             <div className={`decision ${report.decision}`}>{report.decision.replace('_', ' ')}</div>
             <p>Proposal: <strong>{report.proposed_decision}</strong> · Independent audit: <strong>{report.audit.verdict}</strong></p>
-            <div className="score-breakdown"><strong>Trust score breakdown</strong>{Object.entries(report.score_breakdown.components).map(([name, value]) => <div key={name}><span>{name.replaceAll('_',' ')}</span><span>{Math.round(value * 100)}%</span></div>)}<small>Approval threshold: {report.score_breakdown.approve_threshold}%</small></div>
+            <div className="score-breakdown"><strong>Trust score breakdown</strong>{Object.entries(report.score_breakdown.components).map(([name, value]) => <div key={name}><span>{name.replaceAll('_',' ')}</span><span>{Math.round(Number(value) * 100)}%</span></div>)}<small>Approval threshold: {report.score_breakdown.approve_threshold}%</small></div>
             <p>{report.reasons?.[0]}</p>
             <dl>
               <dt>Evidence sources</dt><dd>{report.evidence_used.length}</dd>
@@ -424,19 +675,31 @@ function App() {
               <dt>Missing evidence</dt><dd>{report.missing_evidence.join(', ') || 'None detected'}</dd>
               <dt>Contradictions</dt><dd>{report.contradictions.length}</dd>
             </dl>
-            <a className="link" href={`${API}/decisions/${report.decision_id}/export`} target="_blank" rel="noreferrer">Export audit report ↗</a>
+            <button className="link-button" type="button" onClick={() => void downloadReport()}>Download audit report</button>
           </> : <p className="muted">Create a case to see its evidence based recommendation, policy checks and audit status.</p>}
         </article>
       </div>
-      {report && <article className="panel learning-panel"><div className="panelhead"><div><small>LEARNING & INVESTIGATION</small><h2>Verify and replay</h2></div><RefreshCw/></div>
+      {report && <article className="panel verification-panel"><div className="panelhead"><div><small>SOURCE REVIEW</small><h2>Confirm extracted facts</h2></div><ShieldCheck/></div>
+        <p className="hint">Compare each extracted value with its source excerpt. Your review is added to the audit ledger. A changed review leaves the current decision untouched until you create a new one.</p>
+        {verificationChanged && <div className="stale-decision" role="status"><strong>The displayed decision uses an earlier evidence review.</strong><span>Record a new decision to apply the current claim statuses. The earlier decision remains in history.</span><button type="button" disabled={busy} onClick={() => void reanalyzeReviewedCase()}>Create new decision from reviewed evidence</button></div>}
+        {claims.length ? <div className="claim-review-list">{claims.map(claim => <section className="claim-review" key={claim.claim_id}>
+          <div className="claim-review-heading"><div><strong>{claim.field_name.replaceAll('_',' ')}</strong><span>{String(claim.value ?? '—')}</span></div><span className={`claim-status ${claim.verification_status}`}>{claim.verification_status}</span></div>
+          <blockquote>{claim.text_span?.trim() || 'No source excerpt was retained for this extracted fact.'}</blockquote>
+          <small>{claim.page ? `Page ${claim.page} · ` : ''}Evidence {claim.evidence_id.slice(0,12)}</small>
+          <label>Reviewer note <span>(optional)</span><input maxLength={1000} value={verificationNotes[claim.claim_id] || ''} onChange={event => setVerificationNotes(current => ({...current,[claim.claim_id]:event.target.value}))} placeholder="Explain a mismatch or note the source section"/></label>
+          <div className="claim-review-actions"><button type="button" className="confirm-claim" disabled={busy || claim.verification_status === 'verified'} onClick={() => void updateClaimVerification(claim,'verified')}>Confirm from source</button><button type="button" className="reject-claim" disabled={busy || claim.verification_status === 'rejected'} onClick={() => void updateClaimVerification(claim,'rejected')}>Flag mismatch</button>{claim.verification_status !== 'unverified' && <button type="button" className="reset-claim" disabled={busy} onClick={() => void updateClaimVerification(claim,'unverified')}>Undo review</button>}</div>
+        </section>)}</div> : <p className="muted">No extracted claims are available to verify. Add readable evidence or provide structured records.</p>}
+        {notice && <p className="notice" role="status">{notice}</p>}
+      </article>}
+      {report && !verificationChanged && <article className="panel learning-panel"><div className="panelhead"><div><small>LEARNING & INVESTIGATION</small><h2>Verify and replay</h2></div><RefreshCw/></div>
         <div className="learning-grid"><section><h3>Verified outcome</h3><label>Confirmed result<select value={verifiedDecision} onChange={event => setVerifiedDecision(event.target.value as Report['decision'])}><option value="APPROVE">Approve</option><option value="REJECT">Reject</option><option value="MANUAL_REVIEW">Manual review</option></select></label><button disabled={busy || outcomeMatches !== null} onClick={submitFeedback}>{outcomeMatches === null ? 'Record verified outcome' : 'Outcome recorded'}</button>{outcomeMatches !== null && <p className="hint">{outcomeMatches ? 'Confirmed outcome matches the recorded decision.' : 'Confirmed outcome differs. Record an evidence-based error attribution below.'}</p>}</section>
         <section><h3>Counterfactual replay</h3><label>Claim to correct<select value={replayClaimId} onChange={event => setReplayClaimId(event.target.value)}><option value="">Select a claim</option>{claims.map(claim => <option key={claim.claim_id} value={claim.claim_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Corrected value<input value={replayValue} onChange={event => setReplayValue(event.target.value)} placeholder="Enter corrected evidence value"/></label><button disabled={busy || !replayClaimId || !replayValue.trim()} onClick={runReplay}>Run replay</button></section></div>
         {outcomeMatches === false && <section className="attribution-workspace"><h3>Error attribution</h3><p className="hint">Link the decision error to cited evidence. Source reliability changes only for high-confidence source attributions.</p><form onSubmit={submitAttribution} className="attribution-form"><label>Failure category<select value={attributionCategory} onChange={event => setAttributionCategory(event.target.value)}><option value="SOURCE">Source reliability</option><option value="EXTRACTION">Extraction</option><option value="RETRIEVAL">Retrieval</option><option value="CONTRADICTION">Contradiction</option><option value="POLICY">Policy</option><option value="DECISION">Decision logic</option><option value="CALIBRATION">Calibration</option></select></label><label>Contributing claim<select required value={attributionContributor} onChange={event => setAttributionContributor(event.target.value)}><option value="">Select cited evidence</option>{claims.map(claim => <option key={claim.claim_id} value={claim.evidence_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Attribution confidence <span className="confidence-value">{Math.round(attributionConfidence * 100)}%</span><input type="range" min="0" max="1" step="0.05" value={attributionConfidence} onChange={event => setAttributionConfidence(Number(event.target.value))}/></label><label>Reason<textarea required minLength={1} maxLength={4000} value={attributionRationale} onChange={event => setAttributionRationale(event.target.value)} placeholder="Explain how the cited evidence contributed to the incorrect decision."/></label><button disabled={busy || !attributionContributor || !attributionRationale.trim()}>Save attribution</button></form>{attributions.length > 0 && <div className="attribution-list"><strong>Recorded attributions</strong>{attributions.map(item => <div key={item.id}><span>{item.category} · {Math.round(item.confidence * 100)}%</span><span>{item.contributors.items.join(', ')}</span><p>{item.rationale}</p></div>)}</div>}</section>}
         {notice && <p className="notice" role="status">{notice}</p>}
       </article>}
-      {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a node to inspect its source, policy finding, or audit detail.</p><div className="graph-tools"><label>Node type or status<select value={graphNodeFilter} onChange={event => setGraphNodeFilter(event.target.value)}><option value="all">All nodes</option>{graphNodeTypes.map(type => <option key={type} value={type}>{type}</option>)}{graphStatuses.map(status => <option key={`status-${status}`} value={`status:${status}`}>Status · {status}</option>)}</select></label><label>Relationship<select value={graphRelationFilter} onChange={event => setGraphRelationFilter(event.target.value)}><option value="all">All relationships</option>{graphRelations.map(relation => <option key={relation}>{relation}</option>)}</select></label></div><div className="graph-legend">{graphNodeTypes.map(type => <span key={type} className={`legend-${type.toLowerCase()}`}>{type}</span>)}<span className="legend-contradiction">Dashed red edge · contradiction</span></div><div className="graph-canvas"><ReactFlow nodes={visibleGraphNodes} edges={visibleGraphEdges} fitView onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
+      {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a node to inspect its source, policy finding, or audit detail.</p><div className="graph-tools"><label>Node type or status<select value={graphNodeFilter} onChange={event => setGraphNodeFilter(event.target.value)}><option value="all">All nodes</option>{graphNodeTypes.map(type => <option key={type} value={type}>{type}</option>)}{graphStatuses.map(status => <option key={`status-${status}`} value={`status:${status}`}>Status · {status}</option>)}</select></label><label>Relationship<select value={graphRelationFilter} onChange={event => setGraphRelationFilter(event.target.value)}><option value="all">All relationships</option>{graphRelations.map(relation => <option key={relation}>{relation}</option>)}</select></label></div><div className="graph-legend">{graphNodeTypes.map(type => <span key={type} className={`legend-${type.toLowerCase()}`}>{type}</span>)}<span className="legend-contradiction">Dashed red edge · contradiction</span></div><div className="graph-canvas"><ReactFlow key={`${graphNodeFilter}:${graphRelationFilter}`} nodes={visibleGraphNodes} edges={visibleGraphEdges} fitView onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
       {timeline.length > 0 && <article className="panel timeline-panel"><div className="panelhead"><div><small>AUDIT TIMELINE</small><h2>Case activity</h2></div></div><ol className="timeline-list">{timeline.map(event => <li key={event.id} className={`timeline-${event.kind}`}><time>{new Date(event.occurred_at).toLocaleString()}</time><strong>{event.label}</strong>{event.details && <span>{event.details}</span>}</li>)}</ol></article>}
-      <footer>Prototype · rules are deterministic · uploaded documents are treated as evidence only {caseId && <span>· Case {caseId.slice(0, 8)}</span>}</footer>
+      <footer>Deterministic policy checks · uploaded documents are treated as evidence only {caseId && <span>· Case {caseId.slice(0, 8)}</span>}</footer>
       </> : <article className="panel ledger-panel"><div className="panelhead"><div><small>CHAIN INTEGRITY</small><h2>{ledgerIntegrity ? `${ledgerIntegrity.checked_events} events checked` : 'Checking ledger'}</h2></div><span className={`ledger-status ${ledgerIntegrity?.valid ? 'verified' : 'invalid'}`}>{ledgerIntegrity ? (ledgerIntegrity.valid ? 'Verified' : 'Invalid') : 'Loading'}</span></div>{ledgerIntegrity && !ledgerIntegrity.valid && <p className="ledger-warning">Ledger verification failed at event {ledgerIntegrity.first_invalid ?? 'unknown'}.</p>}{notice && <p className="notice" role="status">{notice}</p>}{ledgerEvents.length ? <div className="ledger-list">{ledgerEvents.map(event => <article key={event.sequence_no}><div className="ledger-event-heading"><strong>#{event.sequence_no} · {event.event_type.replaceAll('_', ' ')}</strong><time>{new Date(event.created_at).toLocaleString()}</time></div><dl><dt>Record</dt><dd>{event.entity_id}</dd><dt>Previous hash</dt><dd className="hash">{event.previous_hash}</dd><dt>Event hash</dt><dd className="hash">{event.event_hash}</dd></dl></article>)}</div> : <p className="muted">No ledger events are recorded yet.</p>}{ledgerEvents.length < ledgerTotal && <button className="load-older" type="button" onClick={() => void loadLedgerPage(ledgerEvents.length, true)}>Load older events</button>}</article>}
     </section>
   </main>;

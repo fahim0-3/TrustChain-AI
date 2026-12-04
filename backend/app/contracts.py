@@ -52,6 +52,11 @@ class FeedbackRequest(BaseModel):
     evidence: list[str] = Field(default_factory=list)
 
 
+class ClaimVerificationRequest(BaseModel):
+    status: Literal["verified", "rejected", "unverified"]
+    note: str = Field(default="", max_length=1000)
+
+
 class AttributionRequest(BaseModel):
     category: Literal["EXTRACTION", "RETRIEVAL", "SOURCE", "CONTRADICTION", "POLICY", "DECISION", "CALIBRATION"]
     contributors: list[str] = Field(min_length=1, max_length=20)

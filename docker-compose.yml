@@ -4,11 +4,13 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     environment:
+      APP_ENV: ${APP_ENV:-development}
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://trustchain:trustchain@postgres:5432/trustchain}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       APP_DEMO_PASSWORD: ${APP_DEMO_PASSWORD:-local-demo-change-me}
       APP_SECRET: ${APP_SECRET:-local-only-change-this-secret-before-deployment}
       RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-120}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-10}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OBJECT_STORAGE_BACKEND: ${OBJECT_STORAGE_BACKEND:-local}
       OBJECT_STORAGE_ENDPOINT: ${OBJECT_STORAGE_ENDPOINT:-http://minio:9000}
@@ -23,21 +25,33 @@ services:
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-12}
       LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-400}
-    ports: ["8001:8000"]
+    ports: ["127.0.0.1:8001:8000"]
     volumes: ["uploads:/app/.data", "model_cache:/root/.cache/huggingface"]
     depends_on:
       postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
   frontend:
-    build: ./frontend
-    ports: ["5173:5173"]
-    depends_on: [backend]
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+    environment:
+      API_ORIGIN: ${VITE_API_BASE_URL:-}
+      NGINX_ENVSUBST_FILTER: ^API_ORIGIN$
+    ports: ["127.0.0.1:5173:80"]
+    depends_on:
+      backend: { condition: service_healthy }
   postgres:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_DB: trustchain
       POSTGRES_USER: trustchain
-      POSTGRES_PASSWORD: trustchain
-    ports: ["5432:5432"]
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-trustchain}
+    ports: ["127.0.0.1:5432:5432"]
     volumes: ["postgres_data:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U trustchain -d trustchain"]

@@ -51,7 +51,8 @@ def build_case_graph(case: dict[str, Any], chunks: list[dict[str, Any]],
 
         add_node(claim["claim_id"], "Claim", f"{claim['field_name']}: {claim['value']}",
                  page=claim.get("page"), text=claim.get("text_span"),
-                 currency=claim.get("currency"), extraction_confidence=claim.get("extraction_confidence"))
+                 currency=claim.get("currency"), extraction_confidence=claim.get("extraction_confidence"),
+                 status=claim.get("verification_status", "unverified"))
         source_id = source_nodes.get(evidence_id)
         registered = claim.get("source_id", "")
         if registered.startswith("source:"):
