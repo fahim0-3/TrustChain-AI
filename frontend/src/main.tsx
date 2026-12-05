@@ -10,6 +10,42 @@ const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const API = `${API_ORIGIN}/api/v1`;
 const HEALTH_URL = `${API_ORIGIN}/health`;
 const sessionKey = 'trustchain-session';
+const evidenceFieldLabels: Record<string, string> = {
+  vendor:'Supplier', invoice_id:'Invoice number', date:'Invoice date', amount:'Invoice total',
+  payment_amount:'Payment amount', payment_status:'Payment status', category:'Expense category',
+  manager_approval:'Manager approval', currency:'Currency',
+};
+const graphRelationLabels: Record<string, string> = {
+  HAS_EVIDENCE:'Includes evidence', DERIVED_FROM:'Extracted from', ISSUED_BY:'Issued by',
+  ABOUT:'Identifies', EVALUATED_BY:'Checked against', HAS_DECISION:'Has decision', CITES:'Uses evidence',
+  HAS_CHECK:'Has check', CHECKS:'Applies rule', USES_EVIDENCE:'Uses evidence', HAS_FINDING:'Found issue',
+  INVOLVES:'Involves', CONTRADICTS:'Conflicts with', HAS_AUDIT:'Audited by', VERIFIED_BY:'Verified by',
+  SUPPORTED_BY:'Supported by', HAS_ATTRIBUTION:'Has attribution', ATTRIBUTES_TO:'Points to',
+  HAS_REPLAY:'Replayed as', PRODUCED:'Produced', OVERRIDES:'Tests changed value',
+};
+function graphRelationLabel(relation: string) {
+  return graphRelationLabels[relation] || relation.toLowerCase().replaceAll('_', ' ');
+}
+function graphNodeLabel(type: string, label: string) {
+  if (type === 'Claim') {
+    const separator = label.indexOf(':');
+    if (separator < 0) return label;
+    const field = label.slice(0, separator).trim();
+    return `${evidenceFieldLabels[field] || field.replaceAll('_', ' ')} · ${label.slice(separator + 1).trim()}`;
+  }
+  if (type === 'PolicyCheck') {
+    const separator = label.indexOf(':');
+    if (separator < 0) return label;
+    const policy = label.slice(0, separator).trim();
+    const status = label.slice(separator + 1).trim().toUpperCase();
+    const readablePolicy: Record<string, string> = {
+      'core-evidence':'Required invoice evidence', 'prohibited-category':'Restricted expense category',
+    };
+    const readableStatus: Record<string, string> = {PASS:'Passed', FAIL:'Failed', REVIEW:'Needs review'};
+    return `${readablePolicy[policy] || policy.replaceAll('-', ' ')} · ${readableStatus[status] || status}`;
+  }
+  return label;
+}
 async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
   const token = sessionStorage.getItem(sessionKey);
@@ -39,7 +75,7 @@ type Report = {
   workflow_stages?: string[];
   workflow_stage_timings_ms?: {stage:string;duration_ms:number;status:string}[];
   score_breakdown: {components: Record<string, number>; approve_threshold: number};
-  input_snapshot?: {sha256?:string;payload?: {case?: {title?:string;claims?: Claim[]}}};
+  input_snapshot?: {sha256?:string;payload?: {case?: {title?:string;claims?: {field_name:string;value:unknown;currency?:string|null}[]}}};
   replay?: {overrides:{field_name:string;original_value:unknown;normalized_value_json:{value:unknown}}[];change_detected:boolean};
 };
 type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id: string; verification_status: 'verified' | 'rejected' | 'unverified'; text_span?: string; page?: number};
@@ -266,20 +302,29 @@ function App() {
     const response = await apiFetch(`${API}/cases/${currentCaseId}/graph`);
     if (!response.ok) return;
     const raw = await response.json();
-    const types = new Map<string, number>();
+    const rankIndexes = new Map<number, number>();
     const ranks: Record<string, number> = {
       Case:0, Document:1, EvidenceSource:1, Chunk:2, Claim:3, Entity:4,
       Policy:4, PolicyCheck:5, Decision:6, Audit:7, Outcome:8, Attribution:8, Replay:9,
     };
     const nodeColors: Record<string,string> = {Case:'#e8f3ee',Document:'#eef5ff',EvidenceSource:'#eef5ff',Chunk:'#f5f7f6',Claim:'#fff8e8',Entity:'#f1edff',Policy:'#e8f3ee',PolicyCheck:'#e8f3ee',Decision:'#e3f5eb',Audit:'#fff4e5',Outcome:'#e3f5eb',Attribution:'#ffeded',Replay:'#edf4ff',Contradiction:'#ffe8e5'};
-    const nodes: Node[] = raw.nodes.map((item: {id:string;type:string;label:string;status?:string;text?:string;note?:string;rationale?:string;explanation?:string;findings?:string[];reasons?:string[]}) => {
-      const index = types.get(item.type) ?? 0;
-      types.set(item.type, index + 1);
+    const orderedNodes = [...raw.nodes].sort((a: {type:string;label:string}, b: {type:string;label:string}) =>
+      (ranks[a.type] ?? 4) - (ranks[b.type] ?? 4) || a.type.localeCompare(b.type) || a.label.localeCompare(b.label));
+    const columnCounts = new Map<number, number>();
+    orderedNodes.forEach((item: {type:string}) => {
       const rank = ranks[item.type] ?? 4;
-      const detail = item.text || item.note || item.rationale || item.explanation || item.findings?.join('\n') || item.reasons?.join('\n') || item.label;
-      return {id:item.id,position:{x:rank*240,y:index*110},data:{label:item.label,sourceText:detail,nodeType:item.type,status:item.status},style:{width:190,border:'1px solid #b8d0c7',borderRadius:8,padding:8,fontSize:12,background:nodeColors[item.type] || '#fff'}};
+      columnCounts.set(rank, (columnCounts.get(rank) ?? 0) + 1);
     });
-    setGraph({nodes,edges:raw.edges.map((edge:{source:string;target:string;type:string},index:number) => ({id:`edge-${index}`,source:edge.source,target:edge.target,label:edge.type,style:edge.type === 'CONTRADICTS' ? {stroke:'#c34235',strokeWidth:2,strokeDasharray:'6 4'} : {stroke:'#7b9d91'}}))});
+    const maxColumnCount = Math.max(1, ...columnCounts.values());
+    const nodes: Node[] = orderedNodes.map((item: {id:string;type:string;label:string;status?:string;text?:string;note?:string;rationale?:string;explanation?:string;findings?:string[];reasons?:string[]}) => {
+      const rank = ranks[item.type] ?? 4;
+      const columnCount = columnCounts.get(rank) ?? 1;
+      const index = rankIndexes.get(rank) ?? 0;
+      rankIndexes.set(rank, index + 1);
+      const detail = item.text || item.note || item.rationale || item.explanation || item.findings?.join('\n') || item.reasons?.join('\n') || item.label;
+      return {id:item.id,position:{x:rank*270,y:(index*165)+(maxColumnCount-columnCount)*82},data:{label:graphNodeLabel(item.type,item.label),sourceText:detail,nodeType:item.type,status:item.status},style:{width:220,minHeight:66,border:'1px solid #b8d0c7',borderRadius:10,padding:12,fontSize:14,fontWeight:500,lineHeight:1.5,whiteSpace:'normal',overflowWrap:'anywhere',background:nodeColors[item.type] || '#fff',boxShadow:'0 2px 8px #183b2d0b'}};
+    });
+    setGraph({nodes,edges:raw.edges.map((edge:{source:string;target:string;type:string},index:number) => ({id:`edge-${index}`,source:edge.source,target:edge.target,type:'smoothstep',label:graphRelationLabel(edge.type),data:{rawRelation:edge.type},style:edge.type === 'CONTRADICTS' ? {stroke:'#c34235',strokeWidth:2,strokeDasharray:'6 4'} : {stroke:'#7b9d91',strokeWidth:1.4},labelStyle:{fontSize:11,fontWeight:600,fill:'#425b50'},labelBgStyle:{fill:'#fff',fillOpacity:0.96},labelBgPadding:[5,3],labelBgBorderRadius:4}))});
   }
 
   async function refreshTimeline(currentCaseId: string) {
@@ -646,15 +691,45 @@ function App() {
   }
 
   const pending = report?.documents?.filter(d => d.extraction_status !== 'complete').length ?? 0;
+  const reportFacts = report?.input_snapshot?.payload?.case?.claims?.filter(claim =>
+    ['vendor','invoice_id','date','amount','payment_amount','payment_status','category','manager_approval'].includes(claim.field_name)
+    && claim.value !== null && claim.value !== undefined && String(claim.value).trim() !== '') ?? [];
+  const readableMissing = report?.missing_evidence.map(field => evidenceFieldLabels[field] || field.replaceAll('_',' ')) ?? [];
+  const reportExplanation = !report ? '' : pending
+    ? 'The uploaded document could not be fully read, so its information needs a human check.'
+    : readableMissing.length
+      ? `Required information is missing: ${readableMissing.join(', ')}.`
+      : report.contradictions.length
+        ? 'The invoice evidence does not agree. Compare the conflicting details before deciding.'
+        : report.audit.verdict !== 'AGREE'
+          ? 'The independent check could not confirm the proposed result. Review the evidence and audit findings.'
+          : report.decision === 'REJECT'
+            ? 'A configured expense policy rejected this claim. Review the policy result and supporting evidence.'
+            : report.decision === 'APPROVE'
+              ? 'Required invoice details were found, configured policy checks passed, and the independent check agreed.'
+              : report.reasons?.[0] || 'This case needs a human review before it can be resolved.';
+  const reportNextStep = !report ? '' : pending
+    ? 'Upload a clearer copy of the document, then run the review again.'
+    : readableMissing.length
+      ? `Add evidence for ${readableMissing.join(', ')}, then run the review again.`
+      : report.contradictions.length
+        ? 'Compare the cited sources, record which information is correct, then review again.'
+        : report.audit.verdict !== 'AGREE'
+          ? 'Open the audit findings and check each cited detail against the source document.'
+          : report.decision === 'REJECT'
+            ? 'Review the policy finding and document the outcome.'
+            : report.decision === 'MANUAL_REVIEW'
+              ? 'Inspect the source evidence and record a reviewer decision.'
+              : 'No follow-up is currently requested. A reviewer can still inspect the source evidence.';
   const graphNodeTypes = Array.from(new Set<string>(graph?.nodes.map(node => String(node.data.nodeType ?? 'Unknown')) ?? [])).sort();
-  const graphRelations = Array.from(new Set<string>(graph?.edges.map(edge => String(edge.label ?? '')) ?? [])).sort();
+  const graphRelations = Array.from(new Set<string>(graph?.edges.map(edge => String(edge.data?.rawRelation ?? edge.label ?? '')) ?? [])).sort();
   const graphStatuses = Array.from(new Set<string>(graph?.nodes.map(node => String(node.data.status ?? '')).filter(Boolean) ?? [])).sort();
   const visibleGraphNodes = graph?.nodes.filter(node => graphNodeFilter === 'all'
     || graphNodeFilter.startsWith('status:') && node.data.status === graphNodeFilter.slice(7)
     || node.data.nodeType === graphNodeFilter) ?? [];
   const visibleGraphNodeIds = new Set(visibleGraphNodes.map(node => node.id));
   const visibleGraphEdges = graph?.edges.filter(edge =>
-    (graphRelationFilter === 'all' || edge.label === graphRelationFilter)
+    (graphRelationFilter === 'all' || edge.data?.rawRelation === graphRelationFilter || edge.label === graphRelationFilter)
     && visibleGraphNodeIds.has(edge.source) && visibleGraphNodeIds.has(edge.target)) ?? [];
   const visibleReviewQueue = reviewQueue.filter(item => reviewFilter === 'ALL' || item.review_status === reviewFilter);
   function nextReviewAction(item: ReviewQueueItem) {
@@ -743,17 +818,21 @@ function App() {
           <div className="panelhead"><div><small>LATEST RESULT</small><h2>{report ? 'Decision report' : 'Awaiting a case'}</h2></div><ShieldCheck/></div>
           {report ? <>
             <div className={`decision ${report.decision}`}>{report.decision.replace('_', ' ')}</div>
-            <p>Proposal: <strong>{report.proposed_decision}</strong> · Independent audit: <strong>{report.audit.verdict}</strong></p>
-            <div className="score-breakdown"><strong>Trust score breakdown</strong>{Object.entries(report.score_breakdown.components).map(([name, value]) => <div key={name}><span>{name.replaceAll('_',' ')}</span><span>{Math.round(Number(value) * 100)}%</span></div>)}<small>Approval threshold: {report.score_breakdown.approve_threshold}%</small></div>
-            <p>{report.reasons?.[0]}</p>
+            <section className="plain-summary" aria-label="Plain-language review summary">
+              <strong>What this result means</strong><p>{reportExplanation}</p>
+              <strong>Invoice details found</strong>
+              {reportFacts.length ? <dl>{reportFacts.map((fact,index) => <React.Fragment key={`${fact.field_name}-${index}`}><dt>{evidenceFieldLabels[fact.field_name] || fact.field_name}</dt><dd>{['amount','payment_amount'].includes(fact.field_name) && fact.currency ? `${fact.currency} ` : ''}{String(fact.value)}</dd></React.Fragment>)}</dl> : <p className="muted">No invoice details are available in this decision snapshot.</p>}
+              <strong>Suggested next step</strong><p>{reportNextStep}</p>
+            </section>
+            <p className="hint">Proposal: <strong>{report.proposed_decision.replaceAll('_',' ')}</strong> · Independent check: <strong>{report.audit.verdict === 'AGREE' ? 'Agreed' : report.audit.verdict === 'DISAGREE' ? 'Disagreed' : 'Could not confirm'}</strong></p>
+            <div className="score-breakdown"><strong>How the review score was calculated</strong>{Object.entries(report.score_breakdown.components).map(([name, value]) => <div key={name}><span>{{completeness:'Required information',consistency:'Evidence consistency',source_reliability:'Source track record',verification:'Source verification',audit_agreement:'Independent check'}[name] || name.replaceAll('_',' ')}</span><span>{Math.round(Number(value) * 100)}%</span></div>)}<small>Approval threshold: {report.score_breakdown.approve_threshold}% · This score is a heuristic review aid, not a probability.</small></div>
             <dl>
-              <dt>Evidence sources</dt><dd>{report.evidence_used.length}</dd>
-              <dt>Parsed facts</dt><dd>{report.claim_count ?? 0}</dd>
-              <dt>Documents awaiting extraction</dt><dd>{pending}</dd>
-              <dt>Missing evidence</dt><dd>{report.missing_evidence.join(', ') || 'None detected'}</dd>
-              <dt>Contradictions</dt><dd>{report.contradictions.length}</dd>
+              <dt>Evidence documents</dt><dd>{report.documents?.length ?? report.evidence_used.length}</dd>
+              <dt>Invoice details found</dt><dd>{report.claim_count ?? 0}</dd>
+              <dt>Documents to check</dt><dd>{pending}</dd>
+              <dt>Required details missing</dt><dd>{readableMissing.join(', ') || 'None detected'}</dd>
+              <dt>Evidence conflicts</dt><dd>{report.contradictions.length}</dd>
             </dl>
-            <p className="next-action"><strong>Evidence to resolve next</strong>{report.missing_evidence.length ? `Supply ${report.missing_evidence.join(', ')} and rerun the review.` : report.contradictions.length ? 'Compare the conflicting source excerpts before approving.' : report.decision === 'MANUAL_REVIEW' ? 'Review the auditor finding and source verification status.' : 'No additional evidence request is currently identified.'}</p>
             <div className="report-actions"><button className="secondary-button" type="button" onClick={() => void downloadReport()}>Download JSON trace</button><button type="button" onClick={() => void downloadPassport()}>Download decision passport</button></div>
           </> : <p className="muted">Create a case to see its evidence based recommendation, policy checks and audit status.</p>}
         </article>
@@ -778,7 +857,7 @@ function App() {
         {outcomeMatches === false && <section className="attribution-workspace"><h3>Error attribution</h3><p className="hint">Link the decision error to cited evidence. Source reliability changes only for high-confidence source attributions.</p><form onSubmit={submitAttribution} className="attribution-form"><label>Failure category<select value={attributionCategory} onChange={event => setAttributionCategory(event.target.value)}><option value="SOURCE">Source reliability</option><option value="EXTRACTION">Extraction</option><option value="RETRIEVAL">Retrieval</option><option value="CONTRADICTION">Contradiction</option><option value="POLICY">Policy</option><option value="DECISION">Decision logic</option><option value="CALIBRATION">Calibration</option></select></label><label>Contributing claim<select required value={attributionContributor} onChange={event => setAttributionContributor(event.target.value)}><option value="">Select cited evidence</option>{claims.map(claim => <option key={claim.claim_id} value={claim.evidence_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Attribution confidence <span className="confidence-value">{Math.round(attributionConfidence * 100)}%</span><input type="range" min="0" max="1" step="0.05" value={attributionConfidence} onChange={event => setAttributionConfidence(Number(event.target.value))}/></label><label>Reason<textarea required minLength={1} maxLength={4000} value={attributionRationale} onChange={event => setAttributionRationale(event.target.value)} placeholder="Explain how the cited evidence contributed to the incorrect decision."/></label><button disabled={busy || !attributionContributor || !attributionRationale.trim()}>Save attribution</button></form>{attributions.length > 0 && <div className="attribution-list"><strong>Recorded attributions</strong>{attributions.map(item => <div key={item.id}><span>{item.category} · {Math.round(item.confidence * 100)}%</span><span>{item.contributors.items.join(', ')}</span><p>{item.rationale}</p></div>)}</div>}</section>}
         {notice && <p className="notice" role="status">{notice}</p>}
       </article>}
-      {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a node to inspect its source, policy finding, or audit detail.</p><div className="graph-tools"><label>Node type or status<select value={graphNodeFilter} onChange={event => setGraphNodeFilter(event.target.value)}><option value="all">All nodes</option>{graphNodeTypes.map(type => <option key={type} value={type}>{type}</option>)}{graphStatuses.map(status => <option key={`status-${status}`} value={`status:${status}`}>Status · {status}</option>)}</select></label><label>Relationship<select value={graphRelationFilter} onChange={event => setGraphRelationFilter(event.target.value)}><option value="all">All relationships</option>{graphRelations.map(relation => <option key={relation}>{relation}</option>)}</select></label></div><div className="graph-legend">{graphNodeTypes.map(type => <span key={type} className={`legend-${type.toLowerCase()}`}>{type}</span>)}<span className="legend-contradiction">Dashed red edge · contradiction</span></div><div className="graph-canvas"><ReactFlow key={`${graphNodeFilter}:${graphRelationFilter}`} nodes={visibleGraphNodes} edges={visibleGraphEdges} fitView onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
+      {graph && <article className="panel graph-panel"><div className="panelhead"><div><small>EVIDENCE EXPLORER</small><h2>Source graph</h2></div></div><p className="hint">Select a node to inspect its source, policy finding, or audit detail. Drag to pan and use the controls to zoom.</p><div className="graph-tools"><label>Node type or status<select value={graphNodeFilter} onChange={event => setGraphNodeFilter(event.target.value)}><option value="all">All nodes</option>{graphNodeTypes.map(type => <option key={type} value={type}>{type}</option>)}{graphStatuses.map(status => <option key={`status-${status}`} value={`status:${status}`}>Status · {status}</option>)}</select></label><label>Relationship<select value={graphRelationFilter} onChange={event => setGraphRelationFilter(event.target.value)}><option value="all">All relationships</option>{graphRelations.map(relation => <option key={relation} value={relation}>{graphRelationLabel(relation)}</option>)}</select></label></div><div className="graph-legend">{graphNodeTypes.map(type => <span key={type} className={`legend-${type.toLowerCase()}`}>{type}</span>)}<span className="legend-contradiction">Dashed red edge · contradiction</span></div><div className="graph-canvas"><ReactFlow key={`${graphNodeFilter}:${graphRelationFilter}`} nodes={visibleGraphNodes} edges={visibleGraphEdges} fitView fitViewOptions={{padding:0.16,maxZoom:0.9}} onNodeClick={(_, node) => setSelectedEvidence(String(node.data.sourceText ?? node.data.label ?? ''))}><Background gap={22} size={1} color="#dce8e2"/><Controls/></ReactFlow></div>{selectedEvidence && <p className="source-text">{selectedEvidence}</p>}</article>}
       {timeline.length > 0 && <article className="panel timeline-panel"><div className="panelhead"><div><small>AUDIT TIMELINE</small><h2>Case activity</h2></div></div><ol className="timeline-list">{timeline.map(event => <li key={event.id} className={`timeline-${event.kind}`}><time>{new Date(event.occurred_at).toLocaleString()}</time><strong>{event.label}</strong>{event.details && <span>{event.details}</span>}</li>)}</ol></article>}
       <footer>Deterministic policy checks · uploaded documents are treated as evidence only {caseId && <span>· Case {caseId.slice(0, 8)}</span>}</footer>
       </> : <article className="panel ledger-panel"><div className="panelhead"><div><small>CHAIN INTEGRITY</small><h2>{ledgerIntegrity ? `${ledgerIntegrity.checked_events} events checked` : 'Checking ledger'}</h2></div><span className={`ledger-status ${ledgerIntegrity?.valid ? 'verified' : 'invalid'}`}>{ledgerIntegrity ? (ledgerIntegrity.valid ? 'Verified' : 'Invalid') : 'Loading'}</span></div>{ledgerIntegrity && !ledgerIntegrity.valid && <p className="ledger-warning">Ledger verification failed at event {ledgerIntegrity.first_invalid ?? 'unknown'}.</p>}{notice && <p className="notice" role="status">{notice}</p>}{ledgerEvents.length ? <div className="ledger-list">{ledgerEvents.map(event => <article key={event.sequence_no}><div className="ledger-event-heading"><strong>#{event.sequence_no} · {event.event_type.replaceAll('_', ' ')}</strong><time>{new Date(event.created_at).toLocaleString()}</time></div><dl><dt>Record</dt><dd>{event.entity_id}</dd><dt>Previous hash</dt><dd className="hash">{event.previous_hash}</dd><dt>Event hash</dt><dd className="hash">{event.event_hash}</dd></dl></article>)}</div> : <p className="muted">No ledger events are recorded yet.</p>}{ledgerEvents.length < ledgerTotal && <button className="load-older" type="button" onClick={() => void loadLedgerPage(ledgerEvents.length, true)}>Load older events</button>}</article>}

@@ -5,8 +5,10 @@ from decimal import Decimal, InvalidOperation
 ALIASES = {
     "₹": "INR", "rs": "INR", "rs.": "INR", "inr": "INR",
     "$": "USD", "usd": "USD", "€": "EUR", "eur": "EUR",
-    "£": "GBP", "gbp": "GBP",
+    "£": "GBP", "gbp": "GBP", "a$": "AUD", "au$": "AUD",
+    "ca$": "CAD", "c$": "CAD",
 }
+CURRENCY_PATTERN = r"(?:AU\$|A\$|CA\$|C\$|AUD|CAD|INR|USD|EUR|GBP|Rs\.?|₹|\$|€|£)"
 
 
 def normalize_currency(value: str | None) -> str | None:
@@ -17,7 +19,7 @@ def normalize_currency(value: str | None) -> str | None:
 
 
 def parse_amount(value: str) -> tuple[Decimal, str | None]:
-    match = re.fullmatch(r"\s*(?:(INR|USD|EUR|GBP|Rs\.?|₹|\$|€|£)\s*)?([\d,]+(?:\.\d{1,2})?)\s*", value, re.I)
+    match = re.fullmatch(rf"\s*({CURRENCY_PATTERN})?\s*([\d,]+(?:\.\d{{1,2}})?)\s*", value, re.I)
     if not match:
         raise ValueError("Amount must include a number and optional supported currency")
     try:
