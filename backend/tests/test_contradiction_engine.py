@@ -35,6 +35,13 @@ class ContradictionEngineTests(unittest.TestCase):
         current = [claim("date", "2026-12-01", "d1"), claim("date", "2026-12-02", "d2"), claim("payment_status", "paid", "p1"), claim("payment_status", "unpaid", "p2")]
         self.assertEqual({item["type"] for item in detect(current)}, {"TEMPORAL", "SEMANTIC"})
 
+    def test_conflicting_manager_approvals_are_high_severity(self):
+        findings = detect([claim("manager_approval", True, "approved"),
+                           claim("manager_approval", False, "denied")])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["field"], "manager_approval")
+        self.assertEqual(findings[0]["severity"], "high")
+
 
 if __name__ == "__main__":
     unittest.main()

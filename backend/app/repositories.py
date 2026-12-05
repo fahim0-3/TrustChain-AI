@@ -126,9 +126,9 @@ def load_attribution(db: Session, decision_id: str) -> list[dict]:
              "confidence": row.confidence, "rationale": row.rationale} for row in rows]
 
 
-def source_failure_contributors(db: Session, decision_id: str) -> set[str]:
-    rows = db.scalars(select(Attribution).where(
-        Attribution.decision_id == decision_id,
+def source_failure_contributors(db: Session, case_id: str) -> set[str]:
+    rows = db.scalars(select(Attribution).join(Decision, Decision.id == Attribution.decision_id).where(
+        Decision.case_id == case_id,
         Attribution.category == "SOURCE",
         Attribution.confidence >= 0.8,
     )).all()
@@ -311,11 +311,15 @@ def load_case(db: Session, case_id: str) -> dict | None:
         "review_status": row.review_status, "assigned_to": row.assigned_to,
         "review_note": row.review_note, "review_updated_at": row.review_updated_at.isoformat(),
         "documents": [{"id": d.id, "filename": d.filename, "mime_type": d.mime_type,
+                       "page_count": d.page_count,
                        "sha256": d.sha256, "size": d.metadata_json.get("size", 0),
                        "extraction_status": d.extraction_status} for d in docs],
         "claims": [{"claim_id": c.id, "evidence_id": c.source_locator_json.get("evidence_id", c.id),
                     "source_id": keys[c.source_locator_json.get("evidence_id", c.id)],
                     "field_name": c.field_name, "value": c.normalized_value_json.get("value"),
+                    "extracted_value": c.source_locator_json.get("extracted_value"),
+                    "correction_note": c.source_locator_json.get("correction_note"),
+                    "corrected_by": c.source_locator_json.get("corrected_by"),
                     "currency": c.source_locator_json.get("currency"), "document_id": c.document_id,
                     "page": c.source_locator_json.get("page"), "char_start": c.source_locator_json.get("char_start"),
                     "char_end": c.source_locator_json.get("char_end"), "text_span": c.raw_text,

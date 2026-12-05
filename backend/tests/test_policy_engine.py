@@ -15,7 +15,7 @@ def claim(field, value, evidence="doc"):
 class PolicyEngineTests(unittest.TestCase):
     def test_complete_small_claim(self):
         checks = evaluate(BUNDLE, [claim("amount", 100), claim("vendor", "Acme"), claim("invoice_id", "A-1")])
-        self.assertEqual([item["status"] for item in checks], ["PASS", "NOT_APPLICABLE", "NOT_APPLICABLE"])
+        self.assertEqual([item["status"] for item in checks], ["PASS", "NOT_APPLICABLE", "NOT_APPLICABLE", "NOT_APPLICABLE"])
 
     def test_missing_or_denied_manager_approval(self):
         base = [claim("amount", 25000), claim("vendor", "Acme"), claim("invoice_id", "A-1")]
@@ -29,6 +29,13 @@ class PolicyEngineTests(unittest.TestCase):
     def test_prohibited_category_rejects_with_evidence(self):
         check = evaluate(BUNDLE, [claim("category", "Prohibited", "category-source")])[2]
         self.assertEqual((check["status"], check["action"], check["evidence_ids"]), ("FAIL", "REJECT", ["category-source"]))
+
+    def test_unpaid_or_pending_reimbursements_require_manual_review(self):
+        for status in ("unpaid", "pending"):
+            check = evaluate(BUNDLE, [claim("payment_status", status)])[3]
+            self.assertEqual((check["status"], check["action"]), ("FAIL", "MANUAL_REVIEW"))
+        paid = evaluate(BUNDLE, [claim("payment_status", "paid")])[3]
+        self.assertEqual(paid["status"], "NOT_APPLICABLE")
 
     def test_declarative_operators_and_validation(self):
         fields = {"amount": [claim("amount", 5)]}

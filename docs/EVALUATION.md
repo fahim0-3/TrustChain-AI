@@ -56,3 +56,23 @@ The workspace compares the heuristic score with reviewer-verified outcomes. Brie
 ## Thresholds
 
 The evaluator gates accuracy, contradiction recall, extraction F1, and false-approval rate. Defaults require 100% accuracy/recall/F1 and zero false approvals on these deterministic fixtures. Override them with `--min-accuracy`, `--min-contradiction-recall`, `--min-extraction-f1`, and `--max-false-approval-rate` when scoring another compatible dataset. Optional answer-grounding, retrieval, and provider measurements are descriptive and do not affect the deterministic pass gate.
+
+## Independent document evaluation still needed
+
+### Local PDF format check (6 December 2026)
+
+For a labeled PDF/image set, put a `labels.jsonl` file beside the documents. Each line names a relative file and human-checked claims, for example:
+
+```json
+{"file":"invoice.pdf","expected_claims":[{"field_name":"vendor","value":"Example Supplier"},{"field_name":"amount","value":"1250.00","currency":"INR"}]}
+```
+
+Run `python evaluations/document_files.py path/to/labels.jsonl` in an environment with the backend dependencies and Tesseract installed, or mount that directory into the backend container and run `python /app/evaluations/document_files.py /samples/labels.jsonl`. This scores extraction and OCR from actual file bytes, reports missing and extra facts per file, and keeps these results separate from the decision benchmark. It does not measure API decisions or cited-answer grounding.
+
+Two downloaded, fictional copies of the same invoice (`sample-invoice.pdf` and `sample-scanned-invoice.pdf`) were scored through `document_files.py`. Four visibly labeled fields were checked: supplier, invoice ID, invoice date, and total. The text PDF returned all four; the scanned PDF returned three, missing the total after OCR changed the currency glyphs. The scorer reported **7 true positives, 0 false positives, 1 false negative, and 0.9333 micro F1** across two formats of one synthetic document. This is not two independent invoices or a real-document accuracy estimate. The scanned page had nonempty OCR text and therefore reported extraction status `complete`, even though its amount was missed; that status is not a claim that every fact was read. The missing total must stay missing for human review. These files are local downloads, not checked-in evaluation fixtures.
+
+The checked-in 30-invoice set is synthetic text. Its extraction result does not measure PDF rendering, scans, OCR, or real supplier layouts. To measure those, collect documents you may lawfully use, remove private information where needed, and keep a separate human-checked answer sheet for vendor, invoice ID, total, currency, date, and payment status. Include readable PDFs, scanned PDFs, and ambiguous dates. Record which page supports each label, whether the page was readable, and whether two reviewers agreed on the label. Do not use the same files to change extraction rules and report a held-out score.
+
+Run each file through the actual upload and analysis API. Compare extracted fields with the answer sheet, count false approvals and manual reviews, and report OCR failures separately. Add human-reviewed retrieval and answer-grounding annotations using the formats above. Keep the synthetic benchmark and this independent result separate in the submission; leave real-document metrics unmeasured until the labeled documents exist.
+
+For a local demonstration measurement, run `python submission/demo_smoke.py` after rebuilding the containers and retain its printed timing, date, and environment details. That is one end-to-end synthetic run, not a latency benchmark.

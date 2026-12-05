@@ -8,19 +8,19 @@ from .currency import CURRENCY_PATTERN, normalize_currency, parse_amount
 
 
 INVOICE_ID_PATTERN = re.compile(
-    r"\b(?:invoice|inv|bill)\b[ \t]*(?:(?:id|no\.?|number|#)[ \t]*(?:[:#=][ \t]*|[ \t]+)|[:#=][ \t]*)([A-Z0-9][A-Z0-9-]{2,})",
+    r"\b(?:invoice|inv|bill)\b[ \t]*(?:(?:id|no\.?|number|#)[ \t]*(?:[:#=][ \t]*|\s+)|[:#=][ \t]*)(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]{2,})\b",
     re.I,
 )
 DATE_PATTERN = re.compile(
     r"(?im)^[ \t]*(?:invoice[ \t]+date|date[ \t]+of[ \t]+(?:issue|invoice)|issued|date)"
-    r"[ \t]*[:=#]?[ \t]*(?P<value>[^\r\n]{1,40})[ \t]*$"
+    r"[ \t]*[:=#]?[ \t]*(?:\r?\n[ \t]*)?(?P<value>[^\r\n]{1,40})[ \t]*$"
 )
 AMOUNT_PATTERN = re.compile(
     rf"\b(?P<label>grand[ \t]+total|total[ \t]+due|amount[ \t]+due|balance[ \t]+due|"
     rf"invoice[ \t]+total|payment(?:[ \t]+amount)?|paid|invoice[ \t]+amount|"
     rf"claim[ \t]+amount|total(?:[ \t]+amount)?|amount)\b"
     rf"[ \t]*[:=]?[ \t]*(?P<currency_before>{CURRENCY_PATTERN})?[ \t]*"
-    rf"(?P<value>\d[\d,]*(?:\.\d{{1,2}})?)"
+    rf"(?P<value>\d[\d,]*(?:\.\d{{1,2}})?)(?![\d,]|\.\d)"
     rf"(?:[ \t]*(?P<currency_after>{CURRENCY_PATTERN}))?",
     re.I,
 )

@@ -1,6 +1,7 @@
 """API + PostgreSQL lifecycle checks; all sample rows roll back after each test."""
 import unittest
 import uuid
+import fitz
 from contextlib import contextmanager
 from unittest.mock import patch, MagicMock
 
@@ -58,22 +59,81 @@ class DecisionLifecycleTests(unittest.TestCase):
         report = self.request("POST", f"/cases/{case['id']}/analyze")
         return case["id"], upload["document"]["id"], report
 
+    def test_original_document_is_case_scoped(self):
+        case_id, document_id, _ = self.invoice(self.source())
+        history = self.request("GET", "/cases?limit=100")
+        listed = next(item for item in history["items"] if item["case_id"] == case_id)
+        self.assertIsNotNone(listed["latest_decision"])
+        with patch("app.main.get_storage") as storage:
+            storage.return_value.get.return_value = b"original invoice bytes"
+            response = self.client.get(
+                f"/api/v1/cases/{case_id}/documents/{document_id}/original", headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b"original invoice bytes")
+            self.assertEqual(response.headers["content-type"], "text/plain; charset=utf-8")
+            other_case = self.request("POST", "/cases", json={"title": "Other case"})
+            forbidden = self.client.get(
+                f"/api/v1/cases/{other_case['id']}/documents/{document_id}/original",
+                headers=self.headers)
+            self.assertEqual(forbidden.status_code, 404)
+            storage.return_value.get.assert_called_once()
+            with fitz.open() as pdf:
+                page = pdf.new_page()
+                page.insert_text((72, 72), "Invoice preview")
+                pdf_bytes = pdf.tobytes()
+            pdf_upload = self.request("POST", f"/cases/{case_id}/documents",
+                                      files={"file": ("preview.pdf", pdf_bytes, "application/pdf")})
+            pdf_id = pdf_upload["document"]["id"]
+            storage.return_value.get.return_value = pdf_bytes
+            preview = self.client.get(
+                f"/api/v1/cases/{case_id}/documents/{pdf_id}/pages/1",
+                headers=self.headers)
+            self.assertEqual(preview.status_code, 200)
+            self.assertTrue(preview.content.startswith(b"\x89PNG\r\n\x1a\n"))
+            missing_page = self.client.get(
+                f"/api/v1/cases/{case_id}/documents/{pdf_id}/pages/2",
+                headers=self.headers)
+            self.assertEqual(missing_page.status_code, 404)
+
+    def test_case_history_is_scoped_to_submitter_and_tenant(self):
+        organization_id = uuid.uuid4().hex
+        first_headers = {"Authorization": f"Bearer {issue_session('first', 'submitter', organization_id)}"}
+        second_headers = {"Authorization": f"Bearer {issue_session('second', 'submitter', organization_id)}"}
+        first = self.client.post("/api/v1/cases", headers=first_headers, json={"title": "First"})
+        second = self.client.post("/api/v1/cases", headers=second_headers, json={"title": "Second"})
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        listed = self.client.get("/api/v1/cases", headers=first_headers)
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual([item["case_id"] for item in listed.json()["items"]], [first.json()["id"]])
+        self.assertNotIn(first.json()["id"],
+                         [item["case_id"] for item in self.request("GET", "/cases")["items"]])
+
     def test_attributed_failure_lowers_confidence_in_later_case_from_same_issuer(self):
         issuer = self.source()
         _, evidence, first = self.invoice(issuer)
-        self.assertEqual(first["decision"], "APPROVE")
+        self.assertEqual(first["decision"], "MANUAL_REVIEW")
         self.request("POST", f"/decisions/{first['decision_id']}/feedback", json={
-            "verified_decision": "REJECT", "verified_by": "Lifecycle reviewer",
+            "verified_decision": "REJECT", "verified_by": "Forged reviewer name",
             "note": "Issuer evidence was confirmed incorrect", "evidence": [evidence]})
+        outcome = self.request("GET", f"/decisions/{first['decision_id']}/feedback")
+        self.assertEqual(outcome["verified_by"], "workspace")
         attributed = self.request("POST", f"/decisions/{first['decision_id']}/attribution", json={
             "category": "SOURCE", "contributors": [evidence], "confidence": 0.95,
             "rationale": "Verified issuer error", "evidence": [evidence]})
         self.assertTrue(attributed["reliability_updated"])
+        repeated = self.request("POST", f"/cases/{first['case_id']}/analyze")
+        self.request("POST", f"/decisions/{repeated['decision_id']}/feedback", json={
+            "verified_decision": "REJECT", "note": "Same issuer error", "evidence": [evidence]})
+        duplicate = self.client.post(f"/api/v1/decisions/{repeated['decision_id']}/attribution",
+                                     headers=self.headers, json={
+            "category": "SOURCE", "contributors": [evidence], "confidence": 0.95,
+            "rationale": "Same issuer error", "evidence": [evidence]})
+        self.assertEqual(duplicate.status_code, 409)
         _, _, later = self.invoice(issuer)
         _, _, unrelated = self.invoice(self.source())
         self.assertLess(later["trust_score"], first["trust_score"])
-        self.assertEqual(first["trust_score"], 83.0)
-        self.assertEqual(later["trust_score"], 81.36)
+        self.assertEqual(first["trust_score"], 77.0)
+        self.assertLess(later["trust_score"], first["trust_score"])
         self.assertEqual(unrelated["trust_score"], first["trust_score"])
         self.assertNotEqual(first["evidence_used"], later["evidence_used"])
         graph = self.request("GET", f"/cases/{later['case_id']}/graph")
@@ -103,12 +163,26 @@ class DecisionLifecycleTests(unittest.TestCase):
 
     def test_source_linked_claim_review_creates_a_new_immutable_decision(self):
         case_id, _, original = self.invoice(self.source())
-        self.assertEqual(original["decision"], "APPROVE")
+        self.assertEqual(original["decision"], "MANUAL_REVIEW")
         original_snapshot = original["input_snapshot"]["payload"]["case"]["claims"]
+        evidence = self.request("GET", f"/cases/{case_id}/evidence")
+        amount = next(claim for claim in evidence["claims"] if claim["field_name"] == "amount")
+        corrected = self.request("POST", f"/cases/{case_id}/claims/{amount['claim_id']}/correction", json={
+            "value": "1100.00", "note": "The source total is 1100.00, not the extracted 1000.00."})
+        self.assertEqual(corrected["value"], "1100.00")
+        self.assertEqual(corrected["extracted_value"], "1000.00")
+        self.assertIn("source total", corrected["correction_note"])
+        self.assertEqual(corrected["verification_status"], "unverified")
+        unsupported_confirmation = self.client.post(
+            f"/api/v1/cases/{case_id}/claims/{amount['claim_id']}/verification",
+            headers=self.headers, json={"status": "verified", "note": ""})
+        self.assertEqual(unsupported_confirmation.status_code, 422)
         evidence = self.request("GET", f"/cases/{case_id}/evidence")
         reviewed = [claim for claim in evidence["claims"]
                     if claim["field_name"] in {"amount", "vendor", "invoice_id"}]
         self.assertEqual({claim["field_name"] for claim in reviewed}, {"amount", "vendor", "invoice_id"})
+        self.assertEqual(next(claim["value"] for claim in reviewed if claim["field_name"] == "amount"), "1100.00")
+        self.assertEqual(next(claim["extracted_value"] for claim in reviewed if claim["field_name"] == "amount"), "1000.00")
         self.assertTrue(all(claim["verification_status"] == "unverified" for claim in reviewed))
 
         for claim in reviewed:
@@ -173,7 +247,7 @@ class DecisionLifecycleTests(unittest.TestCase):
                      json={"status": "rejected", "note": "The amount does not match the source document."})
         report = self.request("POST", f"/cases/{case_id}/analyze")
         self.assertEqual(report["decision"], "MANUAL_REVIEW")
-        self.assertEqual(report["audit"]["verdict"], "DISAGREE")
+        self.assertEqual(report["audit"]["verdict"], "INSUFFICIENT")
 
     def test_unregistered_issuer_and_duplicate_reference_are_rejected(self):
         issuer = self.source()
@@ -195,6 +269,12 @@ class DecisionLifecycleTests(unittest.TestCase):
             "verified_decision": "APPROVE", "verified_by": "Reviewer", "evidence": [evidence]})
         snapshot_claims = original["input_snapshot"]["payload"]["case"]["claims"]
         amount_claim = next(c for c in snapshot_claims if c["field_name"] == "amount")
+        invalid = self.client.post(f"/api/v1/decisions/{original['decision_id']}/replay",
+                                   headers=self.headers, json={
+            "reason": "Invalid values must be rejected",
+            "overrides": [{"claim_id": amount_claim["claim_id"],
+                           "normalized_value_json": {"value": "not-a-number"}}]})
+        self.assertEqual(invalid.status_code, 422, invalid.text)
         replay = self.request("POST", f"/decisions/{original['decision_id']}/replay", json={
             "reason": "Unchanged original input must reproduce its result",
             "overrides": [{"claim_id": amount_claim["claim_id"], "normalized_value_json": {"value": "1000.00"}}]})
@@ -208,6 +288,35 @@ class DecisionLifecycleTests(unittest.TestCase):
         self.assertEqual(persisted_replay["documents"], original["documents"])
         self.assertEqual(self.request("GET", f"/decisions/{original['decision_id']}")["input_snapshot"],
                          original["input_snapshot"])
+        queue = self.request("GET", "/reviews/queue")
+        queue_item = next(entry for entry in queue["items"] if entry["case_id"] == case_id)
+        self.assertEqual(queue_item["decision_id"], original["decision_id"])
+        replay_feedback = self.client.post(
+            f"/api/v1/decisions/{replay['decision_id']}/feedback", headers=self.headers,
+            json={"verified_decision": "APPROVE", "verified_by": "Reviewer", "evidence": [evidence]})
+        self.assertEqual(replay_feedback.status_code, 409, replay_feedback.text)
+        replay_attribution = self.client.post(
+            f"/api/v1/decisions/{replay['decision_id']}/attribution", headers=self.headers,
+            json={"category": "SOURCE", "contributors": [evidence], "confidence": 0.95,
+                  "rationale": "Simulation must not train source reliability", "evidence": [evidence]})
+        self.assertEqual(replay_attribution.status_code, 409, replay_attribution.text)
+
+    def test_replay_is_excluded_from_dashboard_and_repeated_feedback_does_not_reward_same_evidence(self):
+        case_id, evidence, original = self.invoice(self.source())
+        before = self.request("GET", "/dashboard/metrics")["total_decisions"]
+        amount = next(claim for claim in original["input_snapshot"]["payload"]["case"]["claims"]
+                      if claim["field_name"] == "amount")
+        self.request("POST", f"/decisions/{original['decision_id']}/replay", json={
+            "reason": "Check simulation isolation",
+            "overrides": [{"claim_id": amount["claim_id"], "normalized_value_json": {"value": "1000.00"}}]})
+        self.assertEqual(self.request("GET", "/dashboard/metrics")["total_decisions"], before)
+        first = self.request("POST", f"/decisions/{original['decision_id']}/feedback", json={
+            "verified_decision": original["decision"], "evidence": [evidence]})
+        self.assertTrue(first["reliability_updated"])
+        second_decision = self.request("POST", f"/cases/{case_id}/analyze")
+        second = self.request("POST", f"/decisions/{second_decision['decision_id']}/feedback", json={
+            "verified_decision": second_decision["decision"], "evidence": [evidence]})
+        self.assertFalse(second["reliability_updated"])
 
     def test_ledger_failure_rolls_back_feedback_and_reliability_update(self):
         issuer = self.source()

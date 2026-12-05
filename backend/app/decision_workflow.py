@@ -60,10 +60,17 @@ def create_workflow(bundle: PolicyBundle, owner_user_id: str | None = None):
         checks = state["policy_checks"]
         documents = state["case"]["documents"]
         processing_pending = any(doc["extraction_status"] != "complete" for doc in documents)
+        required_fields = {field for check in checks if check["status"] != "NOT_APPLICABLE"
+                           for field in check.get("required_evidence", [])}
+        verification_pending = any(
+            claim["field_name"] in required_fields and claim.get("verification_status") != "verified"
+            for claim in state["case"]["claims"]
+        )
         if any(check["action"] == "REJECT" for check in checks):
             recommendation = "REJECT"
             rationale = "A configured policy has a confirmed reject result."
-        elif state["missing_evidence"] or state["contradictions"] or processing_pending or any(check["action"] == "MANUAL_REVIEW" for check in checks):
+        elif (state["missing_evidence"] or state["contradictions"] or processing_pending
+              or verification_pending or any(check["action"] == "MANUAL_REVIEW" for check in checks)):
             recommendation = "MANUAL_REVIEW"
             rationale = "Required evidence, consistency, or processing needs human review."
         else:

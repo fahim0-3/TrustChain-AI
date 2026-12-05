@@ -50,7 +50,7 @@ def detect(claims: list[dict], prior_invoices: list[dict] | None = None, toleran
     for first in by_field["amount"]:
         for second in by_field["payment_amount"]:
             compare_amounts(first, second, "Invoice amount differs from payment amount.")
-    for field in ("invoice_id", "vendor", "date", "payment_status"):
+    for field in ("invoice_id", "vendor", "date", "payment_status", "manager_approval"):
         for first, second in combinations(by_field[field], 2):
             if str(first["value"]).strip().casefold() == str(second["value"]).strip().casefold():
                 continue
@@ -60,7 +60,7 @@ def detect(claims: list[dict], prior_invoices: list[dict] | None = None, toleran
                     date.fromisoformat(str(first["value"])); date.fromisoformat(str(second["value"]))
                 except ValueError:
                     continue
-            add(kind, "high" if field in {"invoice_id", "payment_status"} else "medium", first, second, f"Conflicting {field} claims for this case.")
+            add(kind, "high" if field in {"invoice_id", "payment_status", "manager_approval"} else "medium", first, second, f"Conflicting {field} claims for this case.")
     invoice_claims = by_field["invoice_id"]
     vendor_values = {str(v["value"]).strip().casefold() for v in by_field["vendor"]}
     for prior in prior_invoices or []:

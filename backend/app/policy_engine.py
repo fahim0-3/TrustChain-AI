@@ -52,6 +52,7 @@ def evaluate(bundle: PolicyBundle, claims: list[dict]) -> list[dict]:
         else:
             status, action = "PASS", None
         checks.append({"policy": rule.key, "status": status, "action": action, "evidence_ids": cited,
+            "required_evidence": list(rule.required_evidence) if matched else [],
             "missing_evidence": missing, "invalid_evidence": invalid,
             "inputs": {field: [claim["value"] for claim in fields.get(field, [])] for field in set(rule.required_evidence) | ({rule.condition.field} if rule.condition and rule.condition.field else set())},
             "explanation": f"Rule {rule.key}: {status.lower().replace('_', ' ')}."})

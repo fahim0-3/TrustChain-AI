@@ -67,7 +67,7 @@ def main() -> int:
         raise SystemExit(f"Missing synthetic fixture: {SAMPLE}")
     started = time.perf_counter()
     session = request("/api/v1/auth/session", method="POST",
-                      body=json_body({"password": local_password()}))
+                      body=json_body({"username": "demo-admin", "password": os.getenv("APP_ADMIN_PASSWORD", "demo-admin-change-me")}))
     token = session["access_token"]
     invoice_id = f"INV-DEMO-{uuid.uuid4().hex[:8].upper()}"
     case = request("/api/v1/cases", token=token, method="POST",

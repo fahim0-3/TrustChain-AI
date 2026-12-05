@@ -75,15 +75,17 @@ type Report = {
   workflow_stages?: string[];
   workflow_stage_timings_ms?: {stage:string;duration_ms:number;status:string}[];
   score_breakdown: {components: Record<string, number>; approve_threshold: number};
-  input_snapshot?: {sha256?:string;payload?: {case?: {title?:string;claims?: {field_name:string;value:unknown;currency?:string|null}[]}}};
+  input_snapshot?: {sha256?:string;payload?: {case?: {title?:string;claims?: {claim_id:string;field_name:string;value:unknown;verification_status:string;currency?:string|null}[]}}};
   replay?: {overrides:{field_name:string;original_value:unknown;normalized_value_json:{value:unknown}}[];change_detected:boolean};
 };
-type Claim = {claim_id: string; field_name: string; value: unknown; evidence_id: string; verification_status: 'verified' | 'rejected' | 'unverified'; text_span?: string; page?: number};
+type Claim = {claim_id: string; field_name: string; value: unknown; extracted_value?: unknown; correction_note?: string; corrected_by?: string; evidence_id: string; document_id?:string|null; verification_status: 'verified' | 'rejected' | 'unverified'; text_span?: string; page?: number};
+type UploadedDocument = {id:string; filename:string; mime_type:string; page_count?:number|null; extraction_status:string};
 type RegisteredSource = {id:string;reference:string;display_name:string};
 type SourceReliability = {source_id:string;reliability:number;observed_successes:number;observed_failures:number;observed_outcomes:number;last_update_reason:string;history:{event_type:string;occurred_at:string;decision_id:string;direction:'increase'|'decrease';reason:string}[]};
 type Attribution = {id: string; category: string; contributors: {items: string[]; evidence: string[]}; confidence: number; rationale: string};
 type LedgerEvent = {sequence_no: number; event_type: string; entity_id: string; previous_hash: string; event_hash: string; created_at: string};
 type DecisionSummary = {decision_id:string;case_id:string;case_title:string;decision:Report['decision'];trust_score:number;created_at:string};
+type CaseHistoryItem = {case_id:string;case_title:string;created_at:string;review_status:string;latest_decision:Omit<DecisionSummary,'case_id'|'case_title'>|null};
 type ReviewStatus = 'OPEN' | 'IN_REVIEW' | 'RESOLVED';
 type ReviewDraft = {status:ReviewStatus;assigned_to:string;note:string};
 type ReviewQueueItem = DecisionSummary & {review_status:ReviewStatus;assigned_to:string|null;review_note:string;review_updated_at:string;priority_score:number;priority:'HIGH'|'MEDIUM'|'LOW';risk_reasons:string[];missing_evidence:string[];unresolved_contradictions:number;audit_verdict:string;contradictions:{type:string;severity:string;status:string;rationale:string}[]};
@@ -103,7 +105,7 @@ function App() {
   const [username, setUsername] = React.useState('workspace');
   const [password, setPassword] = React.useState('');
   const [currentUser, setCurrentUser] = React.useState<{username:string;role:'submitter'|'reviewer'|'admin';organization_id:string}|null>(null);
-  const [activeView, setActiveView] = React.useState<'overview' | 'queue' | 'ledger'>('overview');
+  const [activeView, setActiveView] = React.useState<'overview' | 'queue' | 'history' | 'ledger'>('overview');
   const [loginError, setLoginError] = React.useState('');
   const [title, setTitle] = React.useState('');
   const [caseId, setCaseId] = React.useState('');
@@ -130,8 +132,15 @@ function App() {
   const [graph, setGraph] = React.useState<{nodes: Node[]; edges: Edge[]} | null>(null);
   const [selectedEvidence, setSelectedEvidence] = React.useState('');
   const [claims, setClaims] = React.useState<Claim[]>([]);
+  const [sourceDocuments, setSourceDocuments] = React.useState<UploadedDocument[]>([]);
+  const [previewDocumentId, setPreviewDocumentId] = React.useState('');
+  const [previewPage, setPreviewPage] = React.useState(1);
+  const [previewUrl, setPreviewUrl] = React.useState('');
+  const [previewText, setPreviewText] = React.useState('');
+  const [previewError, setPreviewError] = React.useState('');
   const [verificationChanged, setVerificationChanged] = React.useState(false);
   const [verificationNotes, setVerificationNotes] = React.useState<Record<string,string>>({});
+  const [correctionValues, setCorrectionValues] = React.useState<Record<string,string>>({});
   const [verifiedDecision, setVerifiedDecision] = React.useState<Report['decision']>('APPROVE');
   const [outcomeMatches, setOutcomeMatches] = React.useState<boolean | null>(null);
   const [attributionCategory, setAttributionCategory] = React.useState('SOURCE');
@@ -151,11 +160,41 @@ function App() {
   const [reviewQueueSaving, setReviewQueueSaving] = React.useState('');
   const [reviewQueueError, setReviewQueueError] = React.useState('');
   const [reviewQueueMessage, setReviewQueueMessage] = React.useState('');
+  const [caseHistory, setCaseHistory] = React.useState<CaseHistoryItem[]>([]);
+  const [caseHistoryTotal, setCaseHistoryTotal] = React.useState(0);
+  const [caseHistoryOffset, setCaseHistoryOffset] = React.useState(0);
+  const [caseHistoryError, setCaseHistoryError] = React.useState('');
   const [replayClaimId, setReplayClaimId] = React.useState('');
   const [replayValue, setReplayValue] = React.useState('');
   const [timeline, setTimeline] = React.useState<TimelineEvent[]>([]);
   const [graphNodeFilter, setGraphNodeFilter] = React.useState('all');
   const [graphRelationFilter, setGraphRelationFilter] = React.useState('all');
+  React.useEffect(() => {
+    if (!caseId || !previewDocumentId) { setPreviewUrl(''); return; }
+    const document = sourceDocuments.find(item => item.id === previewDocumentId);
+    if (!document) return;
+    let cancelled = false;
+    const reader = new FileReader();
+    setPreviewUrl('');
+    setPreviewText('');
+    setPreviewError('');
+    const path = `${API}/cases/${caseId}/documents/${previewDocumentId}`;
+    const url = document.mime_type === 'application/pdf' ? `${path}/pages/${previewPage}` : `${path}/original`;
+    void apiFetch(url).then(async response => {
+      if (!response.ok) throw new Error('Original document could not be loaded.');
+      const blob = await response.blob();
+      if (cancelled) return;
+      if (!document.mime_type.startsWith('image/') && document.mime_type !== 'application/pdf') {
+        const content = await blob.text();
+        if (!cancelled) setPreviewText(content);
+        return;
+      }
+      reader.onload = () => { if (!cancelled) setPreviewUrl(String(reader.result)); };
+      reader.onerror = () => { if (!cancelled) setPreviewError('Preview could not be displayed.'); };
+      reader.readAsDataURL(blob);
+    }).catch(error => { if (!cancelled) setPreviewError(error instanceof Error ? error.message : 'Preview unavailable.'); });
+    return () => { cancelled = true; if (reader.readyState === FileReader.LOADING) reader.abort(); };
+  }, [caseId, previewDocumentId, previewPage, sourceDocuments]);
 
   async function refreshStatus() {
     try {
@@ -255,6 +294,30 @@ function App() {
   function showReviewQueue() {
     setActiveView('queue');
     void loadReviewQueue();
+  }
+
+  async function loadCaseHistory(offset = 0) {
+    setCaseHistoryError('');
+    try {
+      const response = await apiFetch(`${API}/cases?limit=25&offset=${offset}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not load case history');
+      setCaseHistory(data.items);
+      setCaseHistoryTotal(data.total);
+      setCaseHistoryOffset(offset);
+    } catch (error) { setCaseHistoryError(error instanceof Error ? error.message : 'Could not load case history.'); }
+  }
+
+  async function analyzeHistoryCase(item: CaseHistoryItem) {
+    setBusy(true);
+    try {
+      const response = await apiFetch(`${API}/cases/${item.case_id}/analyze`, {method:'POST'});
+      const report = await response.json();
+      if (!response.ok) throw new Error(report.detail || 'Could not analyze case');
+      await openDecision({decision_id:report.decision_id,case_id:item.case_id,case_title:item.case_title,
+        decision:report.decision,trust_score:report.trust_score,created_at:new Date().toISOString()});
+    } catch (error) { setCaseHistoryError(error instanceof Error ? error.message : 'Could not analyze case.'); }
+    finally { setBusy(false); }
   }
 
   function updateReviewDraft(caseId: string, update: Partial<ReviewDraft>) {
@@ -462,11 +525,17 @@ function App() {
       setProgressStage('Loading evidence and audit details…');
       const evidenceResponse = await apiFetch(`${API}/cases/${currentCase.id}/evidence`);
       if (evidenceResponse.ok) {
-        const loadedClaims: Claim[] = (await evidenceResponse.json()).claims;
+        const evidenceData = await evidenceResponse.json();
+        const loadedClaims: Claim[] = evidenceData.claims;
         setClaims(loadedClaims);
+        setSourceDocuments(evidenceData.documents || []);
+        setPreviewDocumentId(evidenceData.documents?.[0]?.id || '');
+        setPreviewPage(1);
         setAttributionContributor(loadedClaims[0]?.evidence_id || '');
       } else {
         setClaims([]);
+        setSourceDocuments([]);
+        setPreviewDocumentId('');
         setAttributionContributor('');
       }
       await refreshGraph(currentCase.id);
@@ -491,9 +560,10 @@ function App() {
   function reportDiffersFromClaims(candidate: Claim[], currentReport: Report | null = report) {
     const snapshotClaims = currentReport?.input_snapshot?.payload?.case?.claims;
     if (!snapshotClaims?.length) return false;
-    const snapshotStatuses = new Map(snapshotClaims.map(claim => [claim.claim_id, claim.verification_status]));
+    const snapshotStatuses = new Map(snapshotClaims.map(claim => [claim.claim_id, claim]));
     return candidate.some(claim => snapshotStatuses.has(claim.claim_id)
-      && snapshotStatuses.get(claim.claim_id) !== claim.verification_status);
+      && (snapshotStatuses.get(claim.claim_id)?.verification_status !== claim.verification_status
+        || snapshotStatuses.get(claim.claim_id)?.value !== claim.value));
   }
 
   async function updateClaimVerification(claim: Claim, status: Claim['verification_status']) {
@@ -519,6 +589,29 @@ function App() {
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not record the claim review.');
     } finally { setBusy(false); }
+  }
+
+  async function correctClaim(claim: Claim) {
+    const value = correctionValues[claim.claim_id]?.trim();
+    const note = verificationNotes[claim.claim_id]?.trim();
+    if (!caseId || !value || !note) return;
+    setBusy(true);
+    try {
+      const response = await apiFetch(`${API}/cases/${caseId}/claims/${claim.claim_id}/correction`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({value,note}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not correct the claim');
+      const updatedClaims = claims.map(item => item.claim_id === claim.claim_id
+        ? {...item, value:data.value, extracted_value:data.extracted_value,
+            correction_note:data.correction_note, verification_status:'unverified' as const} : item);
+      setClaims(updatedClaims);
+      setVerificationChanged(true);
+      setCorrectionValues(current => ({...current,[claim.claim_id]:''}));
+      await Promise.all([refreshGraph(caseId), refreshTimeline(caseId)]);
+      setNotice('Corrected claim saved as unverified. Confirm it against the source, then create a new decision.');
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not correct the claim.'); }
+    finally { setBusy(false); }
   }
 
   async function reanalyzeReviewedCase() {
@@ -557,7 +650,7 @@ function App() {
     try {
       const response = await apiFetch(`${API}/decisions/${report.decision_id}/feedback`, {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({verified_decision:verifiedDecision, verified_by:'Workspace reviewer', note:'Verified in the TrustChain review workspace.', evidence:report.evidence_used}),
+        body: JSON.stringify({verified_decision:verifiedDecision, note:'Verified in the TrustChain review workspace.', evidence:report.evidence_used}),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Could not record verified outcome');
@@ -672,6 +765,9 @@ function App() {
       if (!evidenceResponse.ok) throw new Error('Could not load the decision evidence');
       const evidenceData = await evidenceResponse.json();
       setClaims(evidenceData.claims);
+      setSourceDocuments(evidenceData.documents || []);
+      setPreviewDocumentId(evidenceData.documents?.[0]?.id || '');
+      setPreviewPage(1);
       setVerificationChanged(reportDiffersFromClaims(evidenceData.claims, data));
       setAttributionContributor(evidenceData.claims[0]?.evidence_id || '');
       setReplayClaimId(evidenceData.claims[0]?.claim_id || '');
@@ -732,6 +828,8 @@ function App() {
     (graphRelationFilter === 'all' || edge.data?.rawRelation === graphRelationFilter || edge.label === graphRelationFilter)
     && visibleGraphNodeIds.has(edge.source) && visibleGraphNodeIds.has(edge.target)) ?? [];
   const visibleReviewQueue = reviewQueue.filter(item => reviewFilter === 'ALL' || item.review_status === reviewFilter);
+  const replayField = claims.find(claim => claim.claim_id === replayClaimId)?.field_name;
+  const previewDocument = sourceDocuments.find(document => document.id === previewDocumentId);
   function nextReviewAction(item: ReviewQueueItem) {
     if (item.missing_evidence.length) return `Request or attach: ${item.missing_evidence.join(', ')}.`;
     if (item.unresolved_contradictions) return 'Compare the conflicting source records and document which value is supported.';
@@ -750,12 +848,12 @@ function App() {
   return <main>
     <aside>
       <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
-      <nav><button type="button" className={`nav-button ${activeView === 'overview' ? 'active' : ''}`} onClick={() => setActiveView('overview')}><Activity/> Overview</button>{currentUser?.role !== 'submitter' && <button type="button" className={`nav-button ${activeView === 'queue' ? 'active' : ''}`} onClick={showReviewQueue}><ClipboardList/> Review queue</button>}<button type="button" className="nav-button" onClick={() => {setActiveView('overview'); document.getElementById('new-decision')?.scrollIntoView({behavior:'smooth'});}}><FilePlus2/> New decision</button>{currentUser?.role === 'admin' && <button type="button" className={`nav-button ${activeView === 'ledger' ? 'active' : ''}`} onClick={showLedger}><RefreshCw/> Audit ledger</button>}</nav>
+      <nav><button type="button" className={`nav-button ${activeView === 'overview' ? 'active' : ''}`} onClick={() => setActiveView('overview')}><Activity/> Overview</button>{currentUser?.role !== 'submitter' && <button type="button" className={`nav-button ${activeView === 'queue' ? 'active' : ''}`} onClick={showReviewQueue}><ClipboardList/> Review queue</button>}<button type="button" className={`nav-button ${activeView === 'history' ? 'active' : ''}`} onClick={() => {setActiveView('history');void loadCaseHistory();}}><ClipboardList/> Case history</button><button type="button" className="nav-button" onClick={() => {setActiveView('overview'); document.getElementById('new-decision')?.scrollIntoView({behavior:'smooth'});}}><FilePlus2/> New decision</button>{currentUser?.role === 'admin' && <button type="button" className={`nav-button ${activeView === 'ledger' ? 'active' : ''}`} onClick={showLedger}><RefreshCw/> Audit ledger</button>}</nav>
       <div className="sidefoot">{currentUser?.username} · {currentUser?.role}<br/>Evidence first. Decisions you can inspect.</div>
     </aside>
     <section className="content">
-      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>{activeView === 'overview' ? 'Decision intelligence' : activeView === 'queue' ? 'Prioritized review queue' : 'Audit ledger'}</h1><p>{activeView === 'overview' ? 'Review expense claims against their evidence and policy.' : activeView === 'queue' ? 'Work cases in risk order, with each ranking reason visible.' : 'Inspect the append-only event chain and verify its integrity.'}</p></div><div className="header-actions"><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span><button className="secondary-button" onClick={signOut}>Sign out</button></div></header>
-      {activeView === 'queue' ? <article className="panel review-queue-panel">
+      <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>{activeView === 'overview' ? 'Decision intelligence' : activeView === 'queue' ? 'Prioritized review queue' : activeView === 'history' ? 'Case history' : 'Audit ledger'}</h1><p>{activeView === 'overview' ? 'Review expense claims against their evidence and policy.' : activeView === 'queue' ? 'Work cases in risk order, with each ranking reason visible.' : activeView === 'history' ? 'Find earlier cases and inspect their latest recorded decision.' : 'Inspect the append-only event chain and verify its integrity.'}</p></div><div className="header-actions"><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span><button className="secondary-button" onClick={signOut}>Sign out</button></div></header>
+      {activeView === 'history' ? <article className="panel case-history-panel"><div className="panelhead"><div><small>{caseHistoryTotal} CASES</small><h2>All cases</h2></div><button type="button" className="secondary-button" onClick={() => void loadCaseHistory(caseHistoryOffset)}>Refresh</button></div>{caseHistoryError && <p role="alert">{caseHistoryError}</p>}{caseHistory.length ? <div className="recent-list">{caseHistory.map(item => <div className="recent-item" key={item.case_id}><span><strong>{item.case_title}</strong><small>Created {new Date(item.created_at).toLocaleString()} · {item.review_status.replaceAll('_',' ')}</small></span>{item.latest_decision ? <><span className={`decision ${item.latest_decision.decision}`}>{item.latest_decision.decision.replaceAll('_',' ')}</span><button type="button" disabled={busy} onClick={() => void openDecision({...item.latest_decision!,case_id:item.case_id,case_title:item.case_title})}>Open case</button></> : <button type="button" disabled={busy} onClick={() => void analyzeHistoryCase(item)}>Analyze case</button>}</div>)}</div> : !caseHistoryError && <p className="muted">No cases in this workspace yet.</p>}<div className="history-pagination"><button type="button" className="secondary-button" disabled={caseHistoryOffset === 0} onClick={() => void loadCaseHistory(Math.max(0,caseHistoryOffset-25))}>Previous</button><span>{caseHistoryTotal ? `${caseHistoryOffset+1}–${Math.min(caseHistoryOffset+25,caseHistoryTotal)} of ${caseHistoryTotal}` : '0 cases'}</span><button type="button" className="secondary-button" disabled={caseHistoryOffset+25 >= caseHistoryTotal} onClick={() => void loadCaseHistory(caseHistoryOffset+25)}>Next</button></div></article> : activeView === 'queue' ? <article className="panel review-queue-panel">
         <div className="panelhead"><div><small>HUMAN REVIEW WORKLIST · {reviewQueueTotal} CASES</small><h2>Ranked by unresolved risk</h2></div><button type="button" className="secondary-button" disabled={reviewQueueLoading} onClick={() => void loadReviewQueue()}>{reviewQueueLoading ? 'Refreshing…' : 'Refresh queue'}</button></div>
         <p className="hint">Priority reflects recorded missing evidence, unresolved conflicts, audit uncertainty, low trust scores, and incomplete extraction. It is a triage aid, not a fraud score.</p>
         <div className="review-queue-filters" role="group" aria-label="Filter review queue">
@@ -841,18 +939,23 @@ function App() {
       {currentUser && currentUser.role !== 'submitter' && report && <article className="panel verification-panel"><div className="panelhead"><div><small>SOURCE REVIEW</small><h2>Confirm extracted facts</h2></div><ShieldCheck/></div>
         <p className="hint">Compare each extracted value with its source excerpt. Your review is added to the audit ledger. A changed review leaves the current decision untouched until you create a new one.</p>
         {verificationChanged && <div className="stale-decision" role="status"><strong>The displayed decision uses an earlier evidence review.</strong><span>Record a new decision to apply the current claim statuses. The earlier decision remains in history.</span><button type="button" disabled={busy} onClick={() => void reanalyzeReviewedCase()}>Create new decision from reviewed evidence</button></div>}
-        {claims.length ? <div className="claim-review-list">{claims.map(claim => <section className="claim-review" key={claim.claim_id}>
-          <div className="claim-review-heading"><div><strong>{claim.field_name.replaceAll('_',' ')}</strong><span>{String(claim.value ?? '—')}</span></div><span className={`claim-status ${claim.verification_status}`}>{claim.verification_status}</span></div>
+        <div className="source-review-grid"><div>{claims.length ? <div className="claim-review-list">{claims.map(claim => <section className="claim-review" key={claim.claim_id}>
+          <div className="claim-review-heading"><div><strong>{claim.field_name.replaceAll('_',' ')}</strong><span>{claim.extracted_value !== null && claim.extracted_value !== undefined ? 'Reviewer corrected: ' : ''}{String(claim.value ?? '—')}</span></div><span className={`claim-status ${claim.verification_status}`}>{claim.verification_status}</span></div>
+          {claim.extracted_value !== null && claim.extracted_value !== undefined && <p className="hint">Originally extracted: {String(claim.extracted_value)} · Correction reason: {claim.correction_note || 'See audit ledger'}. Confirm the corrected value against the source before approval.</p>}
           <blockquote>{claim.text_span?.trim() || 'No source excerpt was retained for this extracted fact.'}</blockquote>
           <small>{claim.page ? `Page ${claim.page} · ` : ''}Evidence {claim.evidence_id.slice(0,12)}</small>
+          {claim.document_id && <button type="button" className="secondary-button" onClick={() => {setPreviewDocumentId(claim.document_id || '');setPreviewPage(claim.page || 1);}}>View original document</button>}
           <label>Reviewer note <span>(optional)</span><input maxLength={1000} value={verificationNotes[claim.claim_id] || ''} onChange={event => setVerificationNotes(current => ({...current,[claim.claim_id]:event.target.value}))} placeholder="Explain a mismatch or note the source section"/></label>
+          <label>Corrected value<input maxLength={512} value={correctionValues[claim.claim_id] ?? String(claim.value ?? '')} onChange={event => setCorrectionValues(current => ({...current,[claim.claim_id]:event.target.value}))} aria-label={`Corrected ${claim.field_name.replaceAll('_',' ')}`} /></label>
+          <button type="button" disabled={busy || !correctionValues[claim.claim_id]?.trim() || !verificationNotes[claim.claim_id]?.trim()} onClick={() => void correctClaim(claim)}>Save correction</button>
           <div className="claim-review-actions"><button type="button" className="confirm-claim" disabled={busy || claim.verification_status === 'verified'} onClick={() => void updateClaimVerification(claim,'verified')}>Confirm from source</button><button type="button" className="reject-claim" disabled={busy || claim.verification_status === 'rejected'} onClick={() => void updateClaimVerification(claim,'rejected')}>Flag mismatch</button>{claim.verification_status !== 'unverified' && <button type="button" className="reset-claim" disabled={busy} onClick={() => void updateClaimVerification(claim,'unverified')}>Undo review</button>}</div>
-        </section>)}</div> : <p className="muted">No extracted claims are available to verify. Add readable evidence or provide structured records.</p>}
+        </section>)}</div> : <p className="muted">No extracted claims are available to verify. Add readable evidence or provide structured records.</p>}</div>
+        <aside className="source-preview"><strong>Original document</strong>{sourceDocuments.length ? <><label>Uploaded file<select value={previewDocumentId} onChange={event => {setPreviewDocumentId(event.target.value);setPreviewPage(1);}}>{sourceDocuments.map(document => <option key={document.id} value={document.id}>{document.filename}</option>)}</select></label>{previewDocument?.mime_type === 'application/pdf' && (previewDocument.page_count || 0) > 1 && <label>Page<select value={previewPage} onChange={event => setPreviewPage(Number(event.target.value))}>{Array.from({length:previewDocument.page_count || 0},(_,index) => <option key={index} value={index+1}>{index+1}</option>)}</select></label>}{previewError && <p role="alert">{previewError}</p>}{previewUrl ? <img src={previewUrl} alt={`${previewDocument?.filename || 'Original document'}${previewDocument?.mime_type === 'application/pdf' ? `, page ${previewPage}` : ''}`}/> : previewText ? <pre>{previewText}</pre> : !previewError && <p className="hint">Loading original file…</p>}</> : <p className="hint">This case has no uploaded file. Structured records are shown in the claim details.</p>}</aside></div>
         {notice && <p className="notice" role="status">{notice}</p>}
       </article>}
       {currentUser && currentUser.role !== 'submitter' && report && !verificationChanged && <article className="panel learning-panel"><div className="panelhead"><div><small>LEARNING & INVESTIGATION</small><h2>Verify and replay</h2></div><RefreshCw/></div>
         <div className="learning-grid"><section><h3>Verified outcome</h3><label>Confirmed result<select value={verifiedDecision} onChange={event => setVerifiedDecision(event.target.value as Report['decision'])}><option value="APPROVE">Approve</option><option value="REJECT">Reject</option><option value="MANUAL_REVIEW">Manual review</option></select></label><button disabled={busy || outcomeMatches !== null} onClick={submitFeedback}>{outcomeMatches === null ? 'Record verified outcome' : 'Outcome recorded'}</button>{outcomeMatches !== null && <p className="hint">{outcomeMatches ? 'Confirmed outcome matches the recorded decision.' : 'Confirmed outcome differs. Record an evidence-based error attribution below.'}</p>}</section>
-        <section><h3>Counterfactual replay</h3><label>Claim to correct<select value={replayClaimId} onChange={event => setReplayClaimId(event.target.value)}><option value="">Select a claim</option>{claims.map(claim => <option key={claim.claim_id} value={claim.claim_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Corrected value<input value={replayValue} onChange={event => setReplayValue(event.target.value)} placeholder="Enter corrected evidence value"/></label><button disabled={busy || !replayClaimId || !replayValue.trim()} onClick={runReplay}>Run replay</button></section></div>
+        <section><h3>Counterfactual replay</h3><p className="hint"><strong>Simulation only.</strong> Replay results do not change the live case, review queue, or source reliability.</p><label>Claim to simulate<select value={replayClaimId} onChange={event => {setReplayClaimId(event.target.value);setReplayValue('');}}><option value="">Select a claim</option>{claims.map(claim => <option key={claim.claim_id} value={claim.claim_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Hypothetical value{replayField === 'manager_approval' ? <select value={replayValue} onChange={event => setReplayValue(event.target.value)}><option value="">Choose approval</option><option value="yes">Approved</option><option value="no">Denied</option></select> : replayField === 'payment_status' ? <select value={replayValue} onChange={event => setReplayValue(event.target.value)}><option value="">Choose status</option><option value="paid">Paid</option><option value="pending">Pending</option><option value="unpaid">Unpaid</option></select> : <input type={replayField === 'date' ? 'date' : replayField === 'amount' || replayField === 'payment_amount' ? 'number' : 'text'} step={replayField === 'amount' || replayField === 'payment_amount' ? '0.01' : undefined} value={replayValue} onChange={event => setReplayValue(event.target.value)} placeholder={replayField === 'amount' || replayField === 'payment_amount' ? 'e.g. 1250.00' : 'Enter a value to test'}/>}</label><button disabled={busy || !replayClaimId || !replayValue.trim()} onClick={runReplay}>Run simulation</button></section></div>
         {replayResult && <section className="replay-comparison"><div><small>ORIGINAL DECISION</small><strong className={`decision ${report.decision}`}>{report.decision.replaceAll('_',' ')}</strong><span>Score {report.trust_score}</span></div><div className="replay-arrow">→</div><div><small>REPLAY RESULT</small><strong className={`decision ${replayResult.decision}`}>{replayResult.decision.replaceAll('_',' ')}</strong><span>Score {replayResult.trust_score} · {replayResult.replay?.change_detected ? 'decision changed' : 'decision unchanged'}</span></div><div className="replay-diff"><strong>Changed evidence</strong>{replayResult.replay?.overrides.map(item=><p key={item.field_name}>{item.field_name.replaceAll('_',' ')}: <code>{String(item.original_value)}</code> → <code>{String(item.normalized_value_json.value)}</code></p>)}<strong>Next review action</strong><p>{replayResult.missing_evidence.length ? `Provide: ${replayResult.missing_evidence.join(', ')}.` : replayResult.contradictions.length ? 'Resolve the remaining conflicting source evidence.' : replayResult.decision==='MANUAL_REVIEW' ? replayResult.reasons.join(' ') : 'The replay passed its configured checks; the original record remains unchanged.'}</p></div></section>}
         {outcomeMatches === false && <section className="attribution-workspace"><h3>Error attribution</h3><p className="hint">Link the decision error to cited evidence. Source reliability changes only for high-confidence source attributions.</p><form onSubmit={submitAttribution} className="attribution-form"><label>Failure category<select value={attributionCategory} onChange={event => setAttributionCategory(event.target.value)}><option value="SOURCE">Source reliability</option><option value="EXTRACTION">Extraction</option><option value="RETRIEVAL">Retrieval</option><option value="CONTRADICTION">Contradiction</option><option value="POLICY">Policy</option><option value="DECISION">Decision logic</option><option value="CALIBRATION">Calibration</option></select></label><label>Contributing claim<select required value={attributionContributor} onChange={event => setAttributionContributor(event.target.value)}><option value="">Select cited evidence</option>{claims.map(claim => <option key={claim.claim_id} value={claim.evidence_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Attribution confidence <span className="confidence-value">{Math.round(attributionConfidence * 100)}%</span><input type="range" min="0" max="1" step="0.05" value={attributionConfidence} onChange={event => setAttributionConfidence(Number(event.target.value))}/></label><label>Reason<textarea required minLength={1} maxLength={4000} value={attributionRationale} onChange={event => setAttributionRationale(event.target.value)} placeholder="Explain how the cited evidence contributed to the incorrect decision."/></label><button disabled={busy || !attributionContributor || !attributionRationale.trim()}>Save attribution</button></form>{attributions.length > 0 && <div className="attribution-list"><strong>Recorded attributions</strong>{attributions.map(item => <div key={item.id}><span>{item.category} · {Math.round(item.confidence * 100)}%</span><span>{item.contributors.items.join(', ')}</span><p>{item.rationale}</p></div>)}</div>}</section>}
         {notice && <p className="notice" role="status">{notice}</p>}

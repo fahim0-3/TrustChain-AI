@@ -9,20 +9,21 @@ import time
 import base64
 import logging
 import re
+import fitz
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 from sqlalchemy.engine import make_url
 from .database import DATABASE_URL, check_database, SessionLocal
 from . import repositories
-from .models import Case as CaseRow, Document as DocumentRow, LedgerEvent as LedgerEventRow
+from .models import Case as CaseRow, Claim as ClaimRow, Document as DocumentRow, LedgerEvent as LedgerEventRow
 from .models import Decision as DecisionRow, Audit as AuditRow, Outcome as OutcomeRow, Attribution as AttributionRow, Replay as ReplayRow
 from .models import EvidenceSource
 from sqlalchemy import func, select, text
@@ -34,7 +35,8 @@ from .chunking import chunk_pages
 from .embeddings import embed_texts
 from .retrieval import fuse
 from .decision_workflow import run_decision, WORKFLOW_VERSION
-from .contracts import FeedbackRequest, AttributionRequest, ReplayRequest, ClaimVerificationRequest
+from .contracts import (FeedbackRequest, AttributionRequest, ReplayRequest,
+                        ClaimVerificationRequest, ClaimCorrectionRequest)
 from .contradiction_engine import detect
 from .policy_engine import evaluate
 from .decision_audit import audit_proposal, calculate_score, decision_gate
@@ -205,12 +207,13 @@ async def security_middleware(request, call_next):
                     role = actor["role"]
                     reviewer_only = (path == "/api/v1/reviews/queue"
                                      or path.endswith("/review")
-                                     or path.endswith("/verification") or "/feedback" in path
+                                     or path.endswith("/verification") or path.endswith("/correction") or "/feedback" in path
                                      or "/attribution" in path or "/replay" in path)
                     admin_only = (path.startswith("/api/v1/ledger/")
                                   or (path == "/api/v1/sources" and request.method == "POST"))
                     submitter_read = (request.method == "GET" and (
-                        path.startswith("/api/v1/cases/") or path.startswith("/api/v1/decisions/")
+                        path == "/api/v1/cases" or path.startswith("/api/v1/cases/")
+                        or path.startswith("/api/v1/decisions/")
                         or path.startswith("/api/v1/sources") or path == "/api/v1/dashboard/metrics"
                         or path == "/api/v1/auth/me"))
                     submitter_write = (request.method == "POST" and (
@@ -335,12 +338,12 @@ STRUCTURED_FIELDS = {"amount", "payment_amount", "vendor", "invoice_id", "catego
                      "date", "manager_approval", "payment_status"}
 
 
-def normalize_structured_facts(body: StructuredEvidence) -> tuple[dict[str, str], dict[str, str | None]]:
+def normalize_structured_facts(body: StructuredEvidence) -> tuple[dict[str, Any], dict[str, str | None]]:
     """Validate structured evidence and preserve monetary values as exact decimal strings."""
     normalized_currency = normalize_currency(body.currency)
     if body.currency and not normalized_currency:
         raise ValueError("Currency must be a supported three-letter code or alias")
-    facts: dict[str, str] = {}
+    facts: dict[str, Any] = {}
     currencies: dict[str, str | None] = {}
     for raw_key, raw_value in body.facts.items():
         key = raw_key.strip().casefold()
@@ -359,10 +362,42 @@ def normalize_structured_facts(body: StructuredEvidence) -> tuple[dict[str, str]
                 raise ValueError(f"Currency in {key} conflicts with the selected currency")
             facts[key] = format(amount, "f")
             currencies[key] = explicit_currency or normalized_currency
+        elif key == "manager_approval":
+            if isinstance(raw_value, bool):
+                facts[key] = raw_value
+            elif value.casefold() in {"yes", "approved"}:
+                facts[key] = True
+            elif value.casefold() in {"no", "denied"}:
+                facts[key] = False
+            else:
+                raise ValueError("Manager approval must be yes/no or approved/denied")
+            currencies[key] = None
         else:
             facts[key] = value
             currencies[key] = None
     return facts, currencies
+
+
+def normalize_replay_value(field: str, value: Any, currency: str | None) -> tuple[Any, str | None]:
+    if field not in STRUCTURED_FIELDS:
+        raise ValueError("This claim field cannot be replayed")
+    if field in {"vendor", "invoice_id", "category", "date", "payment_status"} and not isinstance(value, str):
+        raise ValueError("This field must be text")
+    normalized, currencies = normalize_structured_facts(
+        StructuredEvidence(facts={field: value}, currency=currency))
+    result = normalized[field]
+    if field in {"vendor", "invoice_id", "category"} and not isinstance(result, str):
+        raise ValueError("This field must be text")
+    if field == "payment_status":
+        result = result.casefold()
+        if result not in {"paid", "unpaid", "pending"}:
+            raise ValueError("Payment status must be paid, unpaid, or pending")
+    if field == "date":
+        try:
+            date.fromisoformat(result)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Date must use YYYY-MM-DD format") from error
+    return result, currencies[field]
 
 
 class DemoLogin(BaseModel):
@@ -596,6 +631,36 @@ def policy_unavailable_report(case: dict[str, Any]) -> dict[str, Any]:
                      "proposal_provider": "deterministic", "proposal_model": "none"},
     }
 
+@app.get("/api/v1/cases")
+def list_cases(request: Request, limit: int = 25, offset: int = 0):
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(422, "Limit must be between 1 and 100 and offset cannot be negative")
+    with SessionLocal() as db:
+        conditions = [CaseRow.organization_id == tenant_context.get()]
+        if request.state.actor["role"] == "submitter":
+            conditions.append(CaseRow.created_by == request.state.actor["user_id"])
+        total = db.scalar(select(func.count()).select_from(CaseRow).where(*conditions)) or 0
+        cases = db.scalars(select(CaseRow).where(*conditions)
+                           .order_by(CaseRow.created_at.desc(), CaseRow.id.desc())
+                           .limit(limit).offset(offset)).all()
+        case_ids = [case.id for case in cases]
+        decisions = db.scalars(select(DecisionRow).where(
+            DecisionRow.case_id.in_(case_ids),
+            ~select(ReplayRow.id).where(ReplayRow.result_decision_id == DecisionRow.id).exists())
+            .order_by(DecisionRow.created_at.desc(), DecisionRow.id.desc())).all() if case_ids else []
+    latest = {}
+    for decision in decisions:
+        latest.setdefault(decision.case_id, decision)
+    return {"total": total, "items": [{
+        "case_id": case.id, "case_title": case.title, "created_at": case.created_at.isoformat(),
+        "review_status": case.review_status,
+        "latest_decision": ({"decision_id": latest[case.id].id,
+                             "decision": latest[case.id].decision,
+                             "trust_score": latest[case.id].trust_score,
+                             "created_at": latest[case.id].created_at.isoformat()}
+                            if case.id in latest else None),
+    } for case in cases]}
+
 @app.get("/api/v1/cases/{case_id}")
 def get_case(case_id: str):
     with SessionLocal() as db: case = repositories.load_case(db, case_id)
@@ -612,6 +677,8 @@ def review_queue():
             partition_by=DecisionRow.case_id,
             order_by=(DecisionRow.created_at.desc(), DecisionRow.id.desc()),
         ).label("position"),
+    ).where(
+        ~select(ReplayRow.id).where(ReplayRow.result_decision_id == DecisionRow.id).exists(),
     ).subquery()
     with SessionLocal() as db:
         rows = db.execute(
@@ -686,12 +753,47 @@ def get_evidence(case_id: str):
         entities = repositories.load_entities(db, case_id)
     return {"documents": case["documents"], "chunks": chunks, "claims": case["claims"], "entities": entities}
 
+@app.get("/api/v1/cases/{case_id}/documents/{document_id}/original")
+def get_original_document(case_id: str, document_id: str):
+    with SessionLocal() as db:
+        document = db.scalar(select(DocumentRow).where(
+            DocumentRow.id == document_id, DocumentRow.case_id == case_id))
+        if document is None:
+            raise HTTPException(404, "Document not found in this case")
+        storage_key, mime_type = document.storage_key, document.mime_type
+    try:
+        data = get_storage().get(storage_key)
+    except FileNotFoundError as error:
+        raise HTTPException(404, "Original document is unavailable") from error
+    return Response(data, media_type=mime_type, headers={"Cache-Control": "no-store"})
+
+@app.get("/api/v1/cases/{case_id}/documents/{document_id}/pages/{page_number}")
+def get_document_page(case_id: str, document_id: str, page_number: int):
+    original = get_original_document(case_id, document_id)
+    if original.media_type != "application/pdf":
+        raise HTTPException(415, "Page preview is available for PDFs only")
+    try:
+        with fitz.open(stream=original.body, filetype="pdf") as document:
+            if page_number < 1 or page_number > len(document):
+                raise HTTPException(404, "Page not found")
+            page = document[page_number - 1]
+            if page.rect.width * page.rect.height * 1.25**2 > 20_000_000:
+                raise HTTPException(413, "Page is too large to preview")
+            image = page.get_pixmap(matrix=fitz.Matrix(1.25, 1.25), alpha=False).tobytes("png")
+    except (fitz.FileDataError, fitz.EmptyFileError) as error:
+        raise HTTPException(422, "PDF preview could not be rendered") from error
+    return Response(image, media_type="image/png", headers={"Cache-Control": "no-store"})
+
 @app.post("/api/v1/cases/{case_id}/claims/{claim_id}/verification")
 def update_claim_verification(case_id: str, claim_id: str, body: ClaimVerificationRequest):
     with SessionLocal() as db:
-        updated = repositories.update_claim_verification(db, case_id, claim_id, body.status)
-        if updated is None:
+        claim = db.scalar(select(ClaimRow).where(ClaimRow.case_id == case_id, ClaimRow.id == claim_id))
+        if claim is None:
             raise HTTPException(404, "Claim not found in this case")
+        if (body.status == "verified" and claim.source_locator_json.get("correction_note")
+                and not body.note.strip()):
+            raise HTTPException(422, "Explain how the corrected value was checked against the source")
+        updated = repositories.update_claim_verification(db, case_id, claim_id, body.status)
         ledger_add("CLAIM_VERIFICATION_RECORDED", claim_id, {
             "case_id": case_id,
             "evidence_id": updated["evidence_id"],
@@ -699,6 +801,44 @@ def update_claim_verification(case_id: str, claim_id: str, body: ClaimVerificati
             "review_note": body.note.strip(),
         }, db)
     return updated
+
+@app.post("/api/v1/cases/{case_id}/claims/{claim_id}/correction")
+def correct_claim(case_id: str, claim_id: str, body: ClaimCorrectionRequest, request: Request):
+    with SessionLocal() as db:
+        claim = db.scalar(select(ClaimRow).join(CaseRow, CaseRow.id == ClaimRow.case_id).where(
+            ClaimRow.case_id == case_id, ClaimRow.id == claim_id,
+            CaseRow.organization_id == tenant_context.get()))
+        if claim is None:
+            raise HTTPException(404, "Claim not found in this case")
+        try:
+            value, currency = normalize_replay_value(
+                claim.field_name, body.value, claim.source_locator_json.get("currency"))
+        except (ValueError, TypeError) as error:
+            raise HTTPException(422, f"Invalid {claim.field_name} correction: {error}") from error
+        original_value = claim.normalized_value_json.get("value")
+        if value == original_value:
+            raise HTTPException(422, "Corrected value must differ from the current value")
+        claim.normalized_value_json = {"value": value}
+        claim.verification_status = "unverified"
+        locator = dict(claim.source_locator_json)
+        locator.setdefault("extracted_value", original_value)
+        locator["correction_note"] = body.note.strip()
+        locator["corrected_by"] = request.state.actor["user_id"]
+        locator["currency"] = currency
+        claim.source_locator_json = locator
+        db.flush()
+        ledger_add("CLAIM_CORRECTED", claim_id, {
+            "case_id": case_id, "evidence_id": locator.get("evidence_id", claim_id),
+            "field_name": claim.field_name, "previous_value": original_value,
+            "extracted_value": locator["extracted_value"], "corrected_value": value,
+            "corrected_by": request.state.actor["user_id"],
+            "verification_status": "unverified", "review_note": body.note.strip(),
+        }, db)
+        result = {"claim_id": claim.id, "case_id": case_id, "field_name": claim.field_name,
+                  "value": value, "extracted_value": locator["extracted_value"],
+                  "correction_note": locator["correction_note"],
+                  "verification_status": claim.verification_status}
+    return result
 
 @app.get("/api/v1/cases/{case_id}/retrieve")
 def retrieve(case_id: str, q: str, request: Request, limit: int = 8):
@@ -902,13 +1042,15 @@ def get_audit(decision_id: str):
     return report["audit"]
 
 @app.post("/api/v1/decisions/{decision_id}/feedback")
-def submit_feedback(decision_id: str, body: FeedbackRequest):
+def submit_feedback(decision_id: str, body: FeedbackRequest, request: Request):
     with SessionLocal() as db:
         row = db.scalar(select(DecisionRow).where(DecisionRow.id == decision_id).with_for_update())
         if row is None:
             raise HTTPException(404, "Decision not found")
         if repositories.load_outcome(db, decision_id) is not None:
             raise HTTPException(409, "A verified outcome has already been recorded for this decision")
+        if db.scalar(select(ReplayRow.id).where(ReplayRow.result_decision_id == decision_id).limit(1)):
+            raise HTTPException(409, "Counterfactual replay results cannot receive operational feedback")
         known_evidence = set(row.report_json.get("evidence_used", []))
         if any(evidence_id not in known_evidence for evidence_id in body.evidence):
             raise HTTPException(422, "Feedback evidence must cite evidence used by the decision")
@@ -917,7 +1059,7 @@ def submit_feedback(decision_id: str, body: FeedbackRequest):
             "id": outcome_id,
             "decision_id": decision_id,
             "verified_decision": body.verified_decision,
-            "verified_by": body.verified_by.strip(),
+            "verified_by": request.state.actor["user_id"],
             "verification_note": body.note.strip(),
             "evidence": body.evidence,
         }
@@ -925,10 +1067,25 @@ def submit_feedback(decision_id: str, body: FeedbackRequest):
         matches = body.verified_decision == row.decision
         reliability_updated = False
         if matches and body.evidence:
-            repositories.update_source_reliability(
-                db, list(dict.fromkeys(body.evidence)), is_failure=False,
-                reason=f"Source contribution verified by outcome for decision {decision_id}")
-            reliability_updated = True
+            previous_outcomes = db.scalars(select(OutcomeRow).join(
+                DecisionRow, DecisionRow.id == OutcomeRow.decision_id).where(
+                DecisionRow.case_id == row.case_id, DecisionRow.id != decision_id,
+                OutcomeRow.verified_decision == DecisionRow.decision)).all()
+            already_credited = {evidence_id for previous in previous_outcomes
+                                for evidence_id in previous.evidence_json}
+            source_keys = repositories.evidence_source_keys(db, already_credited | set(body.evidence))
+            credited_sources = {source_keys[evidence_id] for evidence_id in already_credited}
+            new_evidence = []
+            for evidence_id in body.evidence:
+                source_key = source_keys[evidence_id]
+                if source_key not in credited_sources:
+                    new_evidence.append(evidence_id)
+                    credited_sources.add(source_key)
+            if new_evidence:
+                repositories.update_source_reliability(
+                    db, new_evidence, is_failure=False,
+                    reason=f"Source contribution verified by outcome for decision {decision_id}")
+                reliability_updated = True
         ledger_add("OUTCOME_VERIFIED", outcome_id, {
             "decision_id": decision_id,
             "verified_decision": body.verified_decision,
@@ -955,6 +1112,8 @@ def attribute_outcome(decision_id: str, body: AttributionRequest):
         row = db.scalar(select(DecisionRow).where(DecisionRow.id == decision_id).with_for_update())
         if row is None:
             raise HTTPException(404, "Decision not found")
+        if db.scalar(select(ReplayRow.id).where(ReplayRow.result_decision_id == decision_id).limit(1)):
+            raise HTTPException(409, "Counterfactual replay results cannot receive operational attribution")
         outcome = repositories.load_outcome(db, decision_id)
         if outcome is None:
             raise HTTPException(409, "Record a verified outcome before attribution")
@@ -971,7 +1130,7 @@ def attribute_outcome(decision_id: str, body: AttributionRequest):
             if not set(contributors) <= source_claim_ids or not set(contributors) <= feedback_evidence:
                 raise HTTPException(422, "Source reliability changes require contributor IDs cited by verified feedback")
             if body.confidence >= 0.8:
-                already_attributed = repositories.source_failure_contributors(db, decision_id)
+                already_attributed = repositories.source_failure_contributors(db, row.case_id)
                 keys = repositories.evidence_source_keys(db, set(contributors) | already_attributed)
                 seen = {keys[item] for item in already_attributed}
                 for contributor in contributors:
@@ -1035,8 +1194,15 @@ def replay_decision(decision_id: str, body: ReplayRequest):
             raise HTTPException(422, f"Claim {override.claim_id} is not part of the original case")
         if set(override.normalized_value_json) != {"value"}:
             raise HTTPException(422, "Each override must contain only a normalized value")
+        try:
+            normalized_value, normalized_currency = normalize_replay_value(
+                claim["field_name"], override.normalized_value_json["value"], claim.get("currency"))
+        except (ValueError, TypeError) as error:
+            raise HTTPException(422, f"Invalid {claim['field_name']} override: {error}") from error
         original_value = claim["value"]
-        claim["value"] = override.normalized_value_json["value"]
+        claim["value"] = normalized_value
+        if claim["field_name"] in {"amount", "payment_amount"}:
+            claim["currency"] = normalized_currency
         override_records.append({"claim_id": override.claim_id, "field_name": claim["field_name"],
                                  "original_value": original_value,
                                  "normalized_value_json": override.normalized_value_json})
@@ -1045,9 +1211,15 @@ def replay_decision(decision_id: str, body: ReplayRequest):
     contradictions = detect(case["claims"], prior_invoices)
     missing = list(dict.fromkeys(field for check in checks for field in check["missing_evidence"]))
     processing_pending = any(doc["extraction_status"] != "complete" for doc in case["documents"])
+    required_fields = {field for check in checks if check["status"] != "NOT_APPLICABLE"
+                       for field in check.get("required_evidence", [])}
+    unverified_required = any(claim["field_name"] in required_fields
+                              and claim.get("verification_status") != "verified"
+                              for claim in case["claims"])
     if any(check["action"] == "REJECT" for check in checks):
         proposed = "REJECT"
-    elif missing or contradictions or processing_pending or any(check["action"] == "MANUAL_REVIEW" for check in checks):
+    elif (missing or contradictions or processing_pending or unverified_required
+          or any(check["action"] == "MANUAL_REVIEW" for check in checks)):
         proposed = "MANUAL_REVIEW"
     else:
         proposed = "APPROVE"
@@ -1113,7 +1285,8 @@ def metrics(request: Request):
         if request.state.actor["role"] == "submitter":
             conditions.append(CaseRow.created_by == request.state.actor["user_id"])
         reports = db.scalars(select(DecisionRow).join(CaseRow, CaseRow.id == DecisionRow.case_id)
-                             .where(*conditions)
+                             .where(*conditions, ~select(ReplayRow.id).where(
+                                 ReplayRow.result_decision_id == DecisionRow.id).exists())
                              .order_by(DecisionRow.created_at.desc())).all()
         decision_ids = [row.id for row in reports]
         outcomes = db.scalars(select(OutcomeRow).where(OutcomeRow.decision_id.in_(decision_ids))).all() if decision_ids else []

@@ -45,7 +45,7 @@ The percentages above come from the [official rules](https://snh.hiringspectov.c
 5. Compare extracted claims with the displayed source excerpts. Confirm or flag them, then create a new decision to apply the review; the earlier snapshot stays preserved.
 6. Follow the [demo runbook](DEMO_RUNBOOK.md) to inspect the graph, trace, feedback, replay, and ledger.
 
-To exercise the same upload, analysis, source review, and reanalysis path without the browser, run `python submission/demo_smoke.py`. It reads `APP_DEMO_PASSWORD` from the process environment or local `.env`, never prints it, creates a persisted demo case, verifies the expected synthetic fields against the fixture, and prints measured runtime details. It needs the Compose application running. The generated case and ledger entries remain in the development database.
+To exercise the same upload, analysis, source review, and reanalysis path without the browser, run `python submission/demo_smoke.py`. It signs in as `demo-admin` using `APP_ADMIN_PASSWORD` or the development-only sample password, never prints it, creates a persisted demo case, checks expected synthetic fields against the fixture, and prints measured runtime details. It needs the Compose application running. The generated case and ledger entries remain in the development database.
 
 ## Reproducible evaluation
 
@@ -53,7 +53,9 @@ Run `docker compose run --rm --no-deps backend python /app/evaluations/run.py`. 
 
 These are results on a generated, rule-aligned synthetic fixture set. They do not measure real claim distributions, extraction quality, hosted-model quality, calibrated probabilities, or production accuracy. The full gate also scored 1.00 on this same set, so the audit and confidence layers add traceability and fail-closed controls rather than a measured accuracy increase here. The evaluator's 0.04 ms median is the deterministic in-process fixture path only, not end-to-end request latency.
 
-One local authenticated smoke run on 5 December 2026 completed in 2.2 seconds. It included sign-in, case creation, upload and extraction, initial analysis, review of three expected synthetic claims against their fixture values, reanalysis, evidence graph, timeline, JSON export, and ledger verification. This is one observation on the demo host, not a benchmark or production latency claim. Re-run `python submission/demo_smoke.py` to measure the current machine.
+The separate local PDF format check used a text PDF and scanned copy of the same fictional invoice. Human-checked extraction labels gave 7/8 field matches (micro F1 0.9333); the scanned copy missed the total. This checks two file formats of one synthetic invoice and does not establish accuracy on independent real invoices. The reusable scorer and labeling format are in [`docs/EVALUATION.md`](../docs/EVALUATION.md).
+
+One local authenticated smoke run on 6 December 2026 completed in 30.9 seconds. It included sign-in, case creation, upload and extraction, initial analysis, review of three expected synthetic claims against their fixture values, reanalysis, evidence graph, timeline, JSON export, and ledger verification. The case first received MANUAL_REVIEW at score 77, then APPROVE at score 98 after the three claims were checked. The ledger verified. This is one observation on the demo host, not a benchmark or production latency claim. Re-run `python submission/demo_smoke.py` to measure the current machine.
 
 ## AI, data, and authorship disclosure
 

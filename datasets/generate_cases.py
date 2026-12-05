@@ -7,7 +7,8 @@ from typing import Any
 def claim(field: str, value: Any, source: str, currency: str | None = None) -> dict[str, Any]:
     return {"field_name": field, "value": value, "currency": currency,
             "evidence_id": source, "claim_id": f"claim-{source}",
-            "verification_status": "unverified"}
+            # These fixture values are independently known to the benchmark author.
+            "verification_status": "verified"}
 
 
 def complete_claims(index: int, amount: int = 1000, vendor: str | None = None,

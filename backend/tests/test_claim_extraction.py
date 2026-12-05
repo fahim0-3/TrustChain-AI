@@ -1,6 +1,6 @@
 import unittest
 
-from app.main import StructuredEvidence, extract, normalize_structured_facts
+from app.main import StructuredEvidence, extract, normalize_replay_value, normalize_structured_facts
 
 
 class ClaimExtractionTests(unittest.TestCase):
@@ -75,6 +75,19 @@ class ClaimExtractionTests(unittest.TestCase):
         self.assertEqual((values["amount"]["value"], values["amount"]["currency"]),
                          ("17348.36", "INR"))
 
+    def test_invoice_number_is_not_taken_from_payment_instructions(self):
+        claims = extract(
+            "Invoice no.\nINV-2026-0142\nPlease quote the invoice number with your payment.",
+            "evidence-10", "sample-invoice.pdf",
+        )
+        invoice_ids = [claim["value"] for claim in claims if claim["field_name"] == "invoice_id"]
+        self.assertEqual(invoice_ids, ["INV-2026-0142"])
+
+    def test_amount_with_three_decimal_places_is_not_partially_extracted(self):
+        claims = extract("Invoice ID: INV-123\nVendor: Acme\nTotal: INR 1000.999",
+                         "evidence-precision", "invoice.txt")
+        self.assertFalse(any(claim["field_name"] == "amount" for claim in claims))
+
     def test_final_invoice_total_and_aud_cad_currency_symbols_are_extracted(self):
         for text, expected, currency in (
             ("Description Qty Unit Price Amount\nWidget 2 10.00 20.00\n"
@@ -99,6 +112,12 @@ class ClaimExtractionTests(unittest.TestCase):
         date_claim = next(claim for claim in claims if claim["field_name"] == "date")
         self.assertEqual(date_claim["value"], "2025-05-20")
 
+    def test_invoice_date_on_next_pdf_text_line_is_extracted(self):
+        claims = extract("Invoice date\n18 September 2026\nDue date\n18 October 2026",
+                         "evidence-date", "invoice.pdf")
+        dates = [claim["value"] for claim in claims if claim["field_name"] == "date"]
+        self.assertEqual(dates, ["2026-09-18"])
+
     def test_structured_evidence_preserves_exact_amount_and_currency(self):
         facts, currencies = normalize_structured_facts(StructuredEvidence(
             facts={"payment_amount": "1,234.50", "vendor": "Acme"}, currency="INR"))
@@ -112,6 +131,19 @@ class ClaimExtractionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicts"):
             normalize_structured_facts(StructuredEvidence(
                 facts={"amount": "USD 10.25"}, currency="INR"))
+
+    def test_structured_manager_approval_preserves_boolean_values(self):
+        facts, _ = normalize_structured_facts(StructuredEvidence(
+            facts={"manager_approval": True}))
+        self.assertIs(facts["manager_approval"], True)
+
+    def test_replay_rejects_invalid_values_and_normalizes_supported_values(self):
+        with self.assertRaisesRegex(ValueError, "number"):
+            normalize_replay_value("amount", "not-a-number", "INR")
+        with self.assertRaisesRegex(ValueError, "YYYY-MM-DD"):
+            normalize_replay_value("date", "09/01/2025", None)
+        self.assertEqual(normalize_replay_value("amount", "1000.00", "INR"), ("1000.00", "INR"))
+        self.assertEqual(normalize_replay_value("payment_status", "PAID", None), ("paid", None))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ def case_with(*facts):
         "id": "case-1",
         "documents": [],
         "claims": [
-            {"claim_id": f"claim-{index}", "field_name": field, "value": value, "currency": "INR" if field in {"amount", "payment_amount"} else None, "evidence_id": f"source-{index}"}
+            {"claim_id": f"claim-{index}", "field_name": field, "value": value, "currency": "INR" if field in {"amount", "payment_amount"} else None, "evidence_id": f"source-{index}", "verification_status": "verified"}
             for index, (field, value) in enumerate(facts)
         ],
     }
@@ -44,8 +44,18 @@ class DecisionWorkflowTests(unittest.TestCase):
         self.assertEqual(state["proposal"]["decision"], "APPROVE")
         self.assertEqual(state["final_decision"], "APPROVE")
         self.assertEqual(state["audit"]["verdict"], "AGREE")
-        self.assertEqual(state["score_breakdown"]["score"], 83.0)
+        self.assertEqual(state["score_breakdown"]["score"], 98.0)
         self.assertEqual(state["proposal"]["evidence_ids"], ["source-0", "source-1", "source-2"])
+
+    def test_unverified_required_claims_propose_review_without_audit_disagreement(self):
+        case = case_with(("amount", 100), ("vendor", "Acme"), ("invoice_id", "INV-1"))
+        for claim in case["claims"]:
+            claim["verification_status"] = "unverified"
+        state = self.run_case(case)
+        self.assertEqual(state["proposal"]["decision"], "MANUAL_REVIEW")
+        self.assertEqual(state["final_decision"], "MANUAL_REVIEW")
+        self.assertEqual(state["audit"]["verdict"], "INSUFFICIENT")
+        self.assertEqual(state["score_breakdown"]["score"], 77.0)
 
     def test_missing_evidence_proposes_review(self):
         state = self.run_case(case_with(("amount", 100)))

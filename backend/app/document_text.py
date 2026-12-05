@@ -38,7 +38,8 @@ def extract_pages(data: bytes, mime_type: str) -> tuple[list[tuple[int, str]], s
                     pages.append((number, text))
         except (fitz.FileDataError, fitz.EmptyFileError) as error:
             raise DocumentParsingError("PDF could not be parsed") from error
-        status = "complete" if any(text.strip() for _, text in pages) else "ocr_required"
+        # A readable page does not make the whole PDF complete when another page failed OCR.
+        status = "complete" if pages and all(text.strip() for _, text in pages) else "ocr_required"
         return pages, status
     if mime_type in {"text/plain", "text/csv", "application/json"}:
         try:
