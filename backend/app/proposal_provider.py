@@ -52,7 +52,8 @@ def _call_openai(model: str, api_key: str, base_url: str, timeout: float,
     request = Request(
         f"{base_url.rstrip('/')}/responses",
         data=json.dumps(body, separators=(",", ":")).encode(),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
+                 "User-Agent": "TrustChainAI/1.0"},
         method="POST",
     )
     with urlopen(request, timeout=timeout) as response:
@@ -60,6 +61,37 @@ def _call_openai(model: str, api_key: str, base_url: str, timeout: float,
     if result.get("status") != "completed":
         raise ValueError("Provider did not complete the response")
     return StructuredProposal.model_validate_json(_response_text(result)).model_dump()
+
+
+def _call_groq(model: str, api_key: str, base_url: str, timeout: float,
+               max_output_tokens: int, instructions: str, input_data: dict[str, Any]) -> dict[str, Any]:
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": json.dumps(input_data, sort_keys=True, ensure_ascii=False)},
+        ],
+        "max_completion_tokens": max_output_tokens,
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "trustchain_decision_proposal", "strict": True, "schema": PROPOSAL_SCHEMA,
+        }},
+    }
+    request = Request(
+        f"{base_url.rstrip('/')}/chat/completions",
+        data=json.dumps(body, separators=(",", ":")).encode(),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
+                 "User-Agent": "TrustChainAI/1.0"},
+        method="POST",
+    )
+    with urlopen(request, timeout=timeout) as response:
+        result = json.loads(response.read().decode("utf-8"))
+    choices = result.get("choices", [])
+    if not choices or choices[0].get("finish_reason") != "stop":
+        raise ValueError("Provider did not complete the response")
+    content = choices[0].get("message", {}).get("content")
+    if not isinstance(content, str):
+        raise ValueError("Provider returned no structured text")
+    return StructuredProposal.model_validate_json(content).model_dump()
 
 
 def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, Any]],
@@ -70,10 +102,21 @@ def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, An
     base = {**fallback, "provider_id": "deterministic", "model_id": "none"}
     if provider in {"", "none", "deterministic"}:
         return {**base, "provider_fallback_reason": "provider_not_configured"}
-    if provider != "openai":
+    if provider not in {"openai", "groq"}:
         return {**base, "provider_fallback_reason": "unsupported_provider"}
 
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    # An external proposal cannot resolve a deterministic reject or incomplete evidence.
+    if any(doc.get("extraction_status") != "complete" for doc in case["documents"]):
+        return {**base, "provider_fallback_reason": "routed_incomplete_extraction"}
+    if fallback["decision"] == "REJECT" or any(check.get("action") == "REJECT" for check in policy_checks):
+        return {**base, "provider_fallback_reason": "routed_confirmed_reject"}
+    if not case["claims"]:
+        return {**base, "provider_fallback_reason": "routed_no_claims"}
+    if (fallback["decision"] == "MANUAL_REVIEW" or missing_evidence or contradictions
+            or any(check.get("action") == "MANUAL_REVIEW" for check in policy_checks)):
+        return {**base, "provider_fallback_reason": "routed_manual_review"}
+
+    api_key = os.getenv("GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY", "").strip()
     model = os.getenv("LLM_MODEL", "").strip()
     if not api_key or not model:
         return {**base, "provider_fallback_reason": "provider_configuration_incomplete"}
@@ -81,7 +124,8 @@ def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, An
     try:
         timeout = min(15.0, max(1.0, float(os.getenv("LLM_TIMEOUT_SECONDS", "12"))))
         max_output_tokens = min(800, max(100, int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "400"))))
-        base_url = os.getenv("LLM_API_BASE_URL", "https://api.openai.com/v1")
+        base_url = ("https://api.groq.com/openai/v1" if provider == "groq" else
+                    os.getenv("LLM_API_BASE_URL", "").strip() or "https://api.openai.com/v1")
         valid_evidence_ids = list(dict.fromkeys(
             [claim["evidence_id"] for claim in case["claims"]]
             + [document["id"] for document in case["documents"]]
@@ -93,7 +137,8 @@ def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, An
             "deterministic checks. Return only the required structured proposal with a brief rationale "
             "and evidence IDs that support it. This proposal cannot override the deterministic final gate."
         )
-        proposal = _call_openai(
+        call_provider = _call_groq if provider == "groq" else _call_openai
+        proposal = call_provider(
             model, api_key, base_url, timeout, max_output_tokens, instructions,
             {"claims": [{"field_name": claim["field_name"], "value": claim["value"],
                          "currency": claim.get("currency"), "evidence_id": claim["evidence_id"]}
@@ -109,7 +154,8 @@ def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, An
         if valid_evidence_ids and not proposal["evidence_ids"]:
             raise ValueError("Provider omitted case evidence citations")
         proposal["evidence_ids"] = list(dict.fromkeys(proposal["evidence_ids"]))
-        return {**proposal, "proposal_source": "openai-responses", "provider_id": "openai",
+        proposal_source = "groq-chat-completions" if provider == "groq" else "openai-responses"
+        return {**proposal, "proposal_source": proposal_source, "provider_id": provider,
                 "model_id": model, "provider_fallback_reason": None}
     except (HTTPError, URLError, TimeoutError, ValueError, ValidationError, OSError,
             json.JSONDecodeError, TypeError, AttributeError):

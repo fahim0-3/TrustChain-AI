@@ -2,7 +2,6 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import secrets
 import uuid
 import time
@@ -24,6 +23,7 @@ from .models import Decision as DecisionRow, Audit as AuditRow, Outcome as Outco
 from .models import EvidenceSource
 from sqlalchemy import func, select, text
 from .document_text import extract_pages, DocumentParsingError
+from .claim_extraction import extract
 from .policy_config import load_bundle, resolve_bundle
 from .storage import get_storage
 from .chunking import chunk_pages
@@ -271,38 +271,6 @@ def ledger_add(kind: str, entity_id: str, payload: dict[str, Any], db: Session) 
     repositories.append_ledger(db, event)
     return digest
 
-def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str, Any]]:
-    patterns = {"invoice_id": r"\b(?:invoice|inv)(?:\s*(?:id|no|number|#))?\s*[:#=]\s*([A-Z0-9-]{3,})", "vendor": r"(?:vendor|supplier)\s*[:=]\s*([^\r\n,;]{2,80})", "category": r"category\s*[:=]\s*([^\r\n,;]{2,60})", "date": r"date\s*[:=]\s*(\d{4}-\d{2}-\d{2})"}
-    claims = []
-    amount_pattern = r"\b(?P<label>payment(?:\s+amount)?|paid|total(?:\s+amount)?|claim(?:\s+amount)?|amount)\b\s*[:=]?\s*(?P<currency_before>INR|₹|Rs\.?|USD|\$|EUR|€|GBP|£)?\s*(?P<value>\d[\d,]*(?:\.\d{1,2})?)(?:\s*(?P<currency_after>INR|₹|Rs\.?|USD|\$|EUR|€|GBP|£))?"
-    # Match a complete, labelled invoice ID; do not match "Inv" inside "Invoice".
-    patterns["invoice_id"] = r"\b(?:invoice|inv)(?:\s*(?:id|no|number|#))?\s*[:#=]\s*([A-Z0-9-]{3,})"
-    patterns["payment_status"] = r"\bpayment\s+status\s*[:=]\s*(paid|unpaid|pending)\b"
-    patterns["manager_approval"] = r"\bmanager\s+approval\s*[:=]\s*(yes|no|approved|denied)\b"
-    for field, pattern in patterns.items():
-        for m in re.finditer(pattern, text, re.I):
-            value: Any = m.group(1).strip()
-            currency = None
-            if field == "manager_approval":
-                value = value.lower() in {"yes", "approved"}
-            claims.append({"evidence_id": eid, "field_name": field, "value": value, "currency": currency, "document_id": eid, "page": page, "char_start": m.start(), "char_end": m.end(), "text_span": text[max(0,m.start()-50):m.end()+50], "extraction_confidence": .72, "entity_key": filename})
-    for match in re.finditer(amount_pattern, text, re.I):
-        try:
-            amount, _ = parse_amount(match.group("value"))
-        except ValueError:
-            continue
-        currency_before = normalize_currency(match.group("currency_before"))
-        currency_after = normalize_currency(match.group("currency_after"))
-        currency = currency_before or currency_after
-        if currency_before and currency_after and currency_before != currency_after:
-            currency = None
-        label = match.group("label").casefold()
-        field = "payment_amount" if label.startswith(("payment", "paid")) else "amount"
-        claims.append({"evidence_id": eid, "field_name": field, "value": format(amount, "f"), "currency": currency,
-            "document_id": eid, "page": page, "char_start": match.start(), "char_end": match.end(),
-            "text_span": text[max(0, match.start()-50):match.end()+50], "extraction_confidence": .72, "entity_key": filename})
-    return claims
-
 @app.get("/health")
 def health():
     database_ready = check_database()
@@ -351,7 +319,7 @@ async def upload_document(case_id: str, file: UploadFile = File(...), source_id:
     if file.content_type == "image/png" and not data.startswith(b"\x89PNG\r\n\x1a\n"): raise HTTPException(415, "Invalid PNG signature")
     if file.content_type == "image/jpeg" and not data.startswith(b"\xff\xd8\xff"): raise HTTPException(415, "Invalid JPEG signature")
     try:
-        pages, status = extract_pages(data, file.content_type)
+        pages, status = await run_in_threadpool(extract_pages, data, file.content_type)
     except DocumentParsingError as error:
         raise HTTPException(422, str(error)) from error
     did = str(uuid.uuid4()); name = Path(file.filename or "upload").name; digest = hashlib.sha256(data).hexdigest()
@@ -359,12 +327,21 @@ async def upload_document(case_id: str, file: UploadFile = File(...), source_id:
     claims = [claim for page, text in pages for claim in extract(text, did, name, page)]
     chunks = chunk_pages(pages)
     embeddings = await run_in_threadpool(embed_texts, [chunk["text"] for chunk in chunks])
-    get_storage().put(doc["storage_key"], data, file.content_type)
-    with SessionLocal() as db:
-        repositories.bind_evidence_source(db, did, source_id)
-        repositories.save_document(db, case_id, doc); repositories.save_chunks(db, did, chunks, embeddings); repositories.save_claims(db, case_id, claims)
-        repositories.sync_evidence_relations(db, case_id)
-        ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name, "source_id": source_id}, db)
+    storage = get_storage()
+    storage.put(doc["storage_key"], data, file.content_type)
+    try:
+        with SessionLocal() as db:
+            repositories.bind_evidence_source(db, did, source_id)
+            repositories.save_document(db, case_id, doc); repositories.save_chunks(db, did, chunks, embeddings); repositories.save_claims(db, case_id, claims)
+            repositories.sync_evidence_relations(db, case_id)
+            ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name, "source_id": source_id}, db)
+    except Exception:
+        try:
+            storage.delete(doc["storage_key"])
+        except Exception as cleanup_error:
+            log_event(logging.ERROR, "evidence.storage_cleanup_failed", document_id=did,
+                      error_class=type(cleanup_error).__name__)
+        raise
     return {"document": doc, "claims": claims, "chunk_count": len(chunks), "embedding_status": "complete" if embeddings else "unavailable"}
 
 @app.post("/api/v1/cases/{case_id}/structured-evidence")

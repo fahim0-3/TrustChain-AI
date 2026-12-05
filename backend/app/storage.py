@@ -10,6 +10,7 @@ class ObjectStorage(Protocol):
     def put(self, key: str, data: bytes, content_type: str) -> None: ...
     def get(self, key: str) -> bytes: ...
     def check(self) -> bool: ...
+    def delete(self, key: str) -> None: ...
 
 
 class LocalStorage:
@@ -30,6 +31,9 @@ class LocalStorage:
 
     def check(self) -> bool:
         return self.root.is_dir() and os.access(self.root, os.R_OK | os.W_OK)
+
+    def delete(self, key: str) -> None:
+        self._path(key).unlink(missing_ok=True)
 
 
 class S3Storage:
@@ -61,6 +65,9 @@ class S3Storage:
     def check(self) -> bool:
         self.client.head_bucket(Bucket=self.bucket)
         return True
+
+    def delete(self, key: str) -> None:
+        self.client.delete_object(Bucket=self.bucket, Key=key)
 
 
 def get_storage() -> ObjectStorage:

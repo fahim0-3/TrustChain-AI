@@ -61,10 +61,15 @@ def detect(claims: list[dict], prior_invoices: list[dict] | None = None, toleran
                 except ValueError:
                     continue
             add(kind, "high" if field in {"invoice_id", "payment_status"} else "medium", first, second, f"Conflicting {field} claims for this case.")
+    invoice_claims = by_field["invoice_id"]
+    vendor_values = {str(v["value"]).strip().casefold() for v in by_field["vendor"]}
     for prior in prior_invoices or []:
-        for current in by_field["invoice_id"]:
-            same_vendor = any(str(v["value"]).strip().casefold() == str(prior["vendor"]).strip().casefold() for v in by_field["vendor"])
-            if same_vendor and str(current["value"]).strip().casefold() == str(prior["invoice_id"]).strip().casefold():
+        if not invoice_claims:
+            break
+        if str(prior["vendor"]).strip().casefold() not in vendor_values:
+            continue
+        for current in invoice_claims:
+            if str(current["value"]).strip().casefold() == str(prior["invoice_id"]).strip().casefold():
                 add("DUPLICATE", "high", current, None, f"Invoice ID also occurs in prior case {prior['case_id']}.")
                 findings[-1]["related_case_id"] = prior["case_id"]
     return findings

@@ -6,6 +6,12 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+if __package__:
+    from .metrics import (classification_metrics, extraction_metrics, grounding_metrics,
+                          percentile, provider_metrics)
+else:
+    from metrics import (classification_metrics, extraction_metrics, grounding_metrics,
+                         percentile, provider_metrics)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend" if (ROOT / "backend").exists() else ROOT))
@@ -13,6 +19,7 @@ from app.contradiction_engine import detect
 from app.decision_audit import audit_proposal, calculate_score, decision_gate
 from app.policy_config import load_bundle
 from app.policy_engine import evaluate
+from app.claim_extraction import extract
 
 
 def classify_policy(checks: list[dict]) -> str:
@@ -34,25 +41,33 @@ def binary_metrics(rows: list[dict], expected_key: str, predicted_key: str) -> d
 
 
 def summarize(rows: list[dict], elapsed: list[float]) -> dict:
-    confusion = Counter((row["expected"], row["predicted"]) for row in rows)
-    correct = sum(count for (expected, predicted), count in confusion.items() if expected == predicted)
-    accuracy = correct / len(rows) if rows else 0.0
+    decisions = classification_metrics(rows)
     contradiction_scores = binary_metrics(rows, "expected_contradiction", "contradiction_detected")
     policy_scores = binary_metrics(rows, "expected_policy_violation", "policy_violation_detected")
     missing_scores = binary_metrics(rows, "expected_missing_evidence", "missing_evidence_detected")
     policy_availability_scores = binary_metrics(rows, "expected_policy_unavailable", "policy_unavailable_detected")
     citations = [row["citation_id_validity"] for row in rows if row["citation_id_validity"] is not None]
-    review_rate = sum(row["predicted"] == "MANUAL_REVIEW" for row in rows) / len(rows) if rows else 0.0
+    citation_coverages = [row["evidence_trace_coverage"] for row in rows if row.get("evidence_trace_coverage") is not None]
+    succeeded = sum(row.get("evaluation_status") == "ok" for row in rows)
     return {
-        "case_count": len(rows), "accuracy": round(accuracy, 4),
-        "confusion": {f"{actual}->{predicted}": count for (actual, predicted), count in sorted(confusion.items())},
-        "review_rate": round(review_rate, 4),
+        "case_count": len(rows), "accuracy": decisions["accuracy"],
+        "macro_f1": decisions["macro_f1"], "per_decision": decisions["per_class"],
+        "confusion": decisions["confusion"],
+        "false_approval_count": decisions["false_approval_count"],
+        "false_approval_rate": decisions["false_approval_rate"],
+        "review_rate": decisions["manual_review_rate"],
         "contradiction_detection": contradiction_scores,
         "policy_violation_detection": policy_scores,
         "missing_evidence_detection": missing_scores,
         "policy_unavailable_detection": policy_availability_scores,
         "citation_id_validity": round(sum(citations) / len(citations), 4) if citations else None,
-        "median_latency_ms": round(statistics.median(elapsed), 2) if elapsed else 0.0,
+        "evidence_trace_coverage": round(sum(citation_coverages) / len(citation_coverages), 4) if citation_coverages else None,
+        "pipeline_success_rate": round(succeeded / len(rows), 4) if rows else 0.0,
+        "pipeline_failure_count": len(rows) - succeeded,
+        "latency_ms": {"p50": round(percentile(elapsed, .50), 2),
+                       "p95": round(percentile(elapsed, .95), 2),
+                       "mean": round(statistics.mean(elapsed), 2) if elapsed else 0.0},
+        "throughput_cases_per_second": round(1000 / statistics.mean(elapsed), 2) if elapsed and statistics.mean(elapsed) else 0.0,
     }
 
 
@@ -94,6 +109,7 @@ def run_configuration(cases: list[dict], bundle, configuration: str) -> tuple[di
         results.append({
             "case_id": case["id"], "scenario": case.get("scenario"),
             "expected": case["expected"], "predicted": predicted,
+            "evaluation_status": "ok",
             "expected_contradiction": bool(case.get("expected_contradiction")),
             "contradiction_detected": bool(contradictions),
             "expected_policy_violation": bool(case.get("expected_policy_violation")),
@@ -104,6 +120,10 @@ def run_configuration(cases: list[dict], bundle, configuration: str) -> tuple[di
             "policy_unavailable_detected": policy_unavailable,
             "citation_id_validity": (float(set(proposal["evidence_ids"]) <= known_evidence)
                                      if configuration == "C_full_deterministic_gate" else None),
+            "evidence_trace_coverage": (
+                len(set(proposal["evidence_ids"]) & known_evidence) / len(known_evidence)
+                if configuration == "C_full_deterministic_gate" and known_evidence else
+                (1.0 if configuration == "C_full_deterministic_gate" else None)),
         })
     return summarize(results, elapsed), results
 
@@ -113,8 +133,18 @@ def main():
     parser.add_argument("dataset", nargs="?", type=Path, default=ROOT / "datasets" / "synthetic_v2.jsonl")
     parser.add_argument("--min-accuracy", type=float, default=1.0)
     parser.add_argument("--min-contradiction-recall", type=float, default=1.0)
+    parser.add_argument("--min-extraction-f1", type=float, default=1.0)
+    parser.add_argument("--max-false-approval-rate", type=float, default=0.0)
+    parser.add_argument("--extraction-dataset", type=Path,
+                        default=ROOT / "datasets" / "document_extraction_v1.jsonl")
+    parser.add_argument("--answer-annotations", type=Path,
+                        help="Optional human-reviewed JSONL answer claims with evidence IDs and supported labels")
+    parser.add_argument("--provider-runs", type=Path,
+                        help="Optional JSONL provider measurements with requested/used provider, fallback, latency, cost, and success")
+    parser.add_argument("--output", type=Path, help="Write the JSON report to this path as well as stdout")
     arguments = parser.parse_args()
-    if not all(0 <= value <= 1 for value in (arguments.min_accuracy, arguments.min_contradiction_recall)):
+    if not all(0 <= value <= 1 for value in (arguments.min_accuracy, arguments.min_contradiction_recall,
+                                              arguments.min_extraction_f1, arguments.max_false_approval_rate)):
         parser.error("Evaluation thresholds must be between 0 and 1")
     dataset = arguments.dataset
     bundle_path = ROOT / "backend" / "policies" / "demo-expense.json"
@@ -124,6 +154,9 @@ def main():
     cases = [json.loads(line) for line in dataset.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not cases:
         raise SystemExit("Evaluation dataset is empty")
+    extraction_cases = [json.loads(line) for line in arguments.extraction_dataset.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not extraction_cases:
+        raise SystemExit("Document extraction dataset is empty")
     configurations = {}
     rows_by_config = {}
     for name in ["A_policy_only", "B_policy_plus_contradictions", "C_full_deterministic_gate"]:
@@ -135,16 +168,41 @@ def main():
         "policy_hash": bundle.content_hash,
         "case_count": len(cases),
         "accuracy": full["accuracy"],
+        "decision_safety": {key: full[key] for key in ("accuracy", "macro_f1", "per_decision",
+                             "confusion", "false_approval_count", "false_approval_rate", "review_rate")},
+        "document_extraction": {
+            "dataset": arguments.extraction_dataset.name,
+            "dataset_version": arguments.extraction_dataset.stem,
+            **extraction_metrics(extraction_cases, extract),
+        },
         "confusion": full["confusion"],
         "cases": rows_by_config["C_full_deterministic_gate"],
         "configurations": configurations,
         "scope": "synthetic deterministic component ablation; A is policy-only, B adds contradictions, C adds independent audit and trust gate; not a live-LLM or production benchmark",
+        "provider_performance": provider_metrics(
+            [json.loads(line) for line in arguments.provider_runs.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if arguments.provider_runs else []),
+        "answer_grounding": grounding_metrics(
+            [json.loads(line) for line in arguments.answer_annotations.read_text(encoding="utf-8").splitlines() if line.strip()]
+        ) if arguments.answer_annotations else {
+            "annotated_answer_count": 0, "claim_count": 0, "citation_coverage": None,
+            "citation_support_precision": None, "unsupported_claim_rate": None,
+            "annotation_source": "not measured; supply human-reviewed --answer-annotations",
+        },
     }
     report["thresholds"] = {"accuracy": arguments.min_accuracy,
-                            "contradiction_recall": arguments.min_contradiction_recall}
+                            "contradiction_recall": arguments.min_contradiction_recall,
+                            "extraction_f1": arguments.min_extraction_f1,
+                            "max_false_approval_rate": arguments.max_false_approval_rate}
     report["passed"] = (full["accuracy"] >= arguments.min_accuracy and
-                        full["contradiction_detection"]["recall"] >= arguments.min_contradiction_recall)
-    print(json.dumps(report, indent=2))
+                        full["contradiction_detection"]["recall"] >= arguments.min_contradiction_recall and
+                        report["document_extraction"]["micro_f1"] >= arguments.min_extraction_f1 and
+                        full["false_approval_rate"] <= arguments.max_false_approval_rate)
+    serialized = json.dumps(report, indent=2)
+    print(serialized)
+    if arguments.output:
+        arguments.output.parent.mkdir(parents=True, exist_ok=True)
+        arguments.output.write_text(serialized + "\n", encoding="utf-8")
     if not report["passed"]:
         raise SystemExit(1)
 

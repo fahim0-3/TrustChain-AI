@@ -21,9 +21,10 @@ def case_with(*facts):
 
 
 class DecisionWorkflowTests(unittest.TestCase):
-    def run_case(self, case):
+    def run_case(self, case, provider="none"):
         session = MagicMock()
-        with patch("app.decision_workflow.SessionLocal", return_value=session), \
+        with patch.dict("os.environ", {"LLM_PRIMARY_PROVIDER": provider}), \
+             patch("app.decision_workflow.SessionLocal", return_value=session), \
              patch("app.decision_workflow.repositories.load_case", return_value=case), \
              patch("app.decision_workflow.repositories.prior_invoice_keys", return_value=[]), \
              patch("app.decision_workflow.repositories.replace_contradictions") as save_contradictions, \
@@ -57,6 +58,18 @@ class DecisionWorkflowTests(unittest.TestCase):
         self.assertEqual(state["proposal"]["decision"], "REJECT")
         self.assertEqual(state["final_decision"], "REJECT")
         self.assertTrue(any(check["action"] == "REJECT" for check in state["policy_checks"]))
+
+    def test_workflow_routes_review_and_reject_without_provider_request(self):
+        with patch("app.proposal_provider.urlopen") as request:
+            review = self.run_case(case_with(("amount", 100)), provider="groq")
+            reject = self.run_case(case_with(("amount", 100), ("vendor", "Acme"),
+                                             ("invoice_id", "INV-1"), ("category", "prohibited")),
+                                   provider="groq")
+        request.assert_not_called()
+        self.assertEqual(review["proposal"]["provider_fallback_reason"], "routed_manual_review")
+        self.assertEqual(reject["proposal"]["provider_fallback_reason"], "routed_confirmed_reject")
+        self.assertEqual(review["final_decision"], "MANUAL_REVIEW")
+        self.assertEqual(reject["final_decision"], "REJECT")
 
     def test_auditor_failure_fails_closed(self):
         case = case_with(("amount", 100), ("vendor", "Acme"), ("invoice_id", "INV-1"))
