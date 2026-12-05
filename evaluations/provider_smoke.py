@@ -47,6 +47,7 @@ def main():
                           "provider_used": proposal["provider_id"],
                           "fallback_reason": proposal.get("provider_fallback_reason"),
                           "latency_ms": provider_latency_ms,
+                          "token_usage": proposal.get("provider_usage"),
                           "success": passed,
                       },
                       "audit_verdict": audit["verdict"], "final_decision": final,

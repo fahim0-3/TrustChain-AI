@@ -39,7 +39,7 @@ def _response_text(response: dict[str, Any]) -> str:
 
 
 def _call_openai(model: str, api_key: str, base_url: str, timeout: float,
-                 max_output_tokens: int, instructions: str, input_data: dict[str, Any]) -> dict[str, Any]:
+                 max_output_tokens: int, instructions: str, input_data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int | None]]:
     body = {
         "model": model,
         "instructions": instructions,
@@ -60,11 +60,14 @@ def _call_openai(model: str, api_key: str, base_url: str, timeout: float,
         result = json.loads(response.read().decode("utf-8"))
     if result.get("status") != "completed":
         raise ValueError("Provider did not complete the response")
-    return StructuredProposal.model_validate_json(_response_text(result)).model_dump()
+    usage = result.get("usage", {})
+    return (StructuredProposal.model_validate_json(_response_text(result)).model_dump(),
+            {"input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+             "total_tokens": usage.get("total_tokens")})
 
 
 def _call_groq(model: str, api_key: str, base_url: str, timeout: float,
-               max_output_tokens: int, instructions: str, input_data: dict[str, Any]) -> dict[str, Any]:
+               max_output_tokens: int, instructions: str, input_data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int | None]]:
     body = {
         "model": model,
         "messages": [
@@ -91,7 +94,10 @@ def _call_groq(model: str, api_key: str, base_url: str, timeout: float,
     content = choices[0].get("message", {}).get("content")
     if not isinstance(content, str):
         raise ValueError("Provider returned no structured text")
-    return StructuredProposal.model_validate_json(content).model_dump()
+    usage = result.get("usage", {})
+    return (StructuredProposal.model_validate_json(content).model_dump(),
+            {"input_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens"),
+             "total_tokens": usage.get("total_tokens")})
 
 
 def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, Any]],
@@ -138,7 +144,7 @@ def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, An
             "and evidence IDs that support it. This proposal cannot override the deterministic final gate."
         )
         call_provider = _call_groq if provider == "groq" else _call_openai
-        proposal = call_provider(
+        proposal, usage = call_provider(
             model, api_key, base_url, timeout, max_output_tokens, instructions,
             {"claims": [{"field_name": claim["field_name"], "value": claim["value"],
                          "currency": claim.get("currency"), "evidence_id": claim["evidence_id"]}
@@ -156,7 +162,7 @@ def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, An
         proposal["evidence_ids"] = list(dict.fromkeys(proposal["evidence_ids"]))
         proposal_source = "groq-chat-completions" if provider == "groq" else "openai-responses"
         return {**proposal, "proposal_source": proposal_source, "provider_id": provider,
-                "model_id": model, "provider_fallback_reason": None}
+                "model_id": model, "provider_usage": usage, "provider_fallback_reason": None}
     except (HTTPError, URLError, TimeoutError, ValueError, ValidationError, OSError,
             json.JSONDecodeError, TypeError, AttributeError):
         return {**base, "provider_fallback_reason": "provider_unavailable_or_invalid_response"}

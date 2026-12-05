@@ -8,10 +8,10 @@ from collections import Counter
 from pathlib import Path
 if __package__:
     from .metrics import (classification_metrics, extraction_metrics, grounding_metrics,
-                          percentile, provider_metrics)
+                          percentile, provider_metrics, retrieval_metrics)
 else:
     from metrics import (classification_metrics, extraction_metrics, grounding_metrics,
-                         percentile, provider_metrics)
+                         percentile, provider_metrics, retrieval_metrics)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend" if (ROOT / "backend").exists() else ROOT))
@@ -141,11 +141,17 @@ def main():
                         help="Optional human-reviewed JSONL answer claims with evidence IDs and supported labels")
     parser.add_argument("--provider-runs", type=Path,
                         help="Optional JSONL provider measurements with requested/used provider, fallback, latency, cost, and success")
+    parser.add_argument("--retrieval-annotations", type=Path,
+                        help="Optional human-labeled JSONL retrieval results with relevant and retrieved evidence IDs")
+    parser.add_argument("--retrieval-k", type=int, default=5,
+                        help="Fixed cutoff K for retrieval metrics (default: 5)")
     parser.add_argument("--output", type=Path, help="Write the JSON report to this path as well as stdout")
     arguments = parser.parse_args()
     if not all(0 <= value <= 1 for value in (arguments.min_accuracy, arguments.min_contradiction_recall,
                                               arguments.min_extraction_f1, arguments.max_false_approval_rate)):
         parser.error("Evaluation thresholds must be between 0 and 1")
+    if arguments.retrieval_k < 1:
+        parser.error("--retrieval-k must be at least 1")
     dataset = arguments.dataset
     bundle_path = ROOT / "backend" / "policies" / "demo-expense.json"
     if not bundle_path.exists():
@@ -182,6 +188,9 @@ def main():
         "provider_performance": provider_metrics(
             [json.loads(line) for line in arguments.provider_runs.read_text(encoding="utf-8").splitlines() if line.strip()]
             if arguments.provider_runs else []),
+        "retrieval_quality": retrieval_metrics(
+            [json.loads(line) for line in arguments.retrieval_annotations.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if arguments.retrieval_annotations else [], arguments.retrieval_k),
         "answer_grounding": grounding_metrics(
             [json.loads(line) for line in arguments.answer_annotations.read_text(encoding="utf-8").splitlines() if line.strip()]
         ) if arguments.answer_annotations else {

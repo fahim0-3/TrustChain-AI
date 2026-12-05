@@ -18,8 +18,8 @@ GROQ_CONFIG = {"LLM_PRIMARY_PROVIDER": "groq", "GROQ_API_KEY": "test-groq-key",
                "LLM_MODEL": "openai/gpt-oss-20b", "LLM_API_BASE_URL": "https://api.openai.com/v1"}
 
 
-def provider_response(proposal):
-    payload = {"status": "completed", "output": [{"type": "message", "content": [
+def provider_response(proposal, usage=None):
+    payload = {"status": "completed", "usage": usage or {}, "output": [{"type": "message", "content": [
         {"type": "output_text", "text": json.dumps(proposal)}]}]}
     return io.BytesIO(json.dumps(payload).encode())
 
@@ -49,6 +49,16 @@ class ProposalProviderTests(unittest.TestCase):
         self.assertEqual(proposal["model_id"], "test-model")
         self.assertIsNone(proposal["provider_fallback_reason"])
         self.assertIn("/responses", request.call_args.args[0].full_url)
+
+    def test_openai_usage_is_recorded_only_when_provider_returns_it(self):
+        output = {"decision": "APPROVE", "rationale": "Evidence supports the proposal.",
+                  "evidence_ids": ["source-1"]}
+        response = provider_response(output, {"input_tokens": 123, "output_tokens": 27, "total_tokens": 150})
+        with patch.dict("os.environ", CONFIG, clear=False), \
+             patch("app.proposal_provider.urlopen", return_value=response):
+            proposal = propose_with_provider(CASE, [], [], [], FALLBACK)
+        self.assertEqual(proposal["provider_usage"],
+                         {"input_tokens": 123, "output_tokens": 27, "total_tokens": 150})
 
     def test_invalid_or_out_of_case_citation_falls_back(self):
         output = {"decision": "APPROVE", "rationale": "Unsupported.",

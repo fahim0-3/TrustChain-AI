@@ -35,6 +35,20 @@ class DashboardMetricsTests(unittest.TestCase):
         self.assertEqual(result["total_decisions"], 0)
         self.assertIsNone(result["feedback"]["accuracy_percent"])
         self.assertEqual(result["recent_decisions"], [])
+        self.assertEqual(result["confidence_diagnostics"]["status"], "insufficient_data")
+        self.assertIsNone(result["confidence_diagnostics"]["brier_score"])
+
+    def test_confidence_diagnostics_wait_for_verified_sample_threshold(self):
+        reports = [{"id": f"d{i}", "case_id": f"c{i}", "decision": "APPROVE",
+                    "trust_score": 90, "created_at": str(i), "report_json": {}}
+                   for i in range(20)]
+        outcomes = [{"decision_id": f"d{i}", "verified_decision": "APPROVE" if i < 18 else "REJECT"}
+                    for i in range(20)]
+        diagnostics = build_dashboard_metrics(reports, outcomes, {}, {"valid": True})["confidence_diagnostics"]
+        self.assertEqual(diagnostics["status"], "measured")
+        self.assertEqual(diagnostics["sample_count"], 20)
+        self.assertIsNotNone(diagnostics["brier_score"])
+        self.assertAlmostEqual(diagnostics["bins"][-1]["observed_accuracy"], 0.9)
 
 
 if __name__ == "__main__":

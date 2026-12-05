@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import html
 import json
 import os
 import secrets
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
@@ -200,6 +201,15 @@ class ReviewUpdate(BaseModel):
 def list_sources():
     with SessionLocal() as db:
         return repositories.list_sources(db)
+
+
+@app.get("/api/v1/sources/{source_id}/reliability")
+def source_reliability(source_id: str):
+    with SessionLocal() as db:
+        result = repositories.source_reliability_detail(db, source_id)
+    if result is None:
+        raise HTTPException(404, "Registered source not found")
+    return result
 
 
 @app.post("/api/v1/sources")
@@ -714,6 +724,57 @@ def decision(decision_id: str):
 
 @app.get("/api/v1/decisions/{decision_id}/export")
 def export(decision_id: str): return decision(decision_id)
+
+
+@app.get("/api/v1/decisions/{decision_id}/passport", response_class=HTMLResponse)
+def decision_passport(decision_id: str):
+    """Download a self-contained, printable decision explanation for an authenticated reviewer."""
+    report = decision(decision_id)
+    snapshot_case = (report.get("input_snapshot", {}).get("payload", {}).get("case", {}))
+    claims = snapshot_case.get("claims", [])
+    documents = report.get("documents", [])
+    esc = html.escape
+    claim_rows = "".join(
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            esc(str(item.get("field_name", ""))), esc(str(item.get("value", ""))),
+            esc(str(item.get("evidence_id", ""))), esc(str(item.get("page", "—"))),
+            esc(str(item.get("text_span", "")))) for item in claims)
+    document_rows = "".join(
+        "<tr><td>{}</td><td><code>{}</code></td><td>{}</td></tr>".format(
+            esc(str(item.get("filename", ""))), esc(str(item.get("sha256", ""))),
+            esc(str(item.get("extraction_status", "unknown")))) for item in documents)
+    check_rows = "".join(
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            esc(str(item.get("policy", ""))), esc(str(item.get("status", ""))),
+            esc(str(item.get("action", ""))), esc(str(item.get("explanation", ""))))
+        for item in report.get("policy_checks", []))
+    stage_rows = "".join(
+        "<li><strong>{}</strong> — {} ms ({})</li>".format(
+            esc(str(item.get("stage", ""))), esc(str(item.get("duration_ms", "—"))),
+            esc(str(item.get("status", "completed"))))
+        for item in report.get("workflow_stage_timings_ms", []))
+    audit = report.get("audit", {})
+    score = report.get("score_breakdown", {})
+    provider = report.get("versions", {})
+    score_rows = "".join("<li>{}: {}%</li>".format(esc(key.replace("_", " ")),
+                       esc(str(round(float(value) * 100))))
+                       for key, value in score.get("components", {}).items())
+    findings = "".join("<li>{}</li>".format(esc(str(item))) for item in audit.get("findings", []))
+    reasons = "".join("<li>{}</li>".format(esc(str(item))) for item in report.get("reasons", []))
+    conflicts = "".join("<li>{}</li>".format(esc(str(item.get("rationale", item))))
+                         for item in report.get("contradictions", [])) or "<li>None recorded</li>"
+    body = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Decision passport · {esc(decision_id)}</title>
+<style>body{{font:15px system-ui,sans-serif;max-width:980px;margin:36px auto;padding:0 22px;color:#172c2d}}h1,h2{{font-family:system-ui}}h1{{font-size:28px}}h2{{margin-top:28px;border-bottom:1px solid #dce5e1;padding-bottom:8px}}.result{{display:inline-block;padding:8px 12px;border-radius:6px;background:#e8f3ee;font-weight:800}}.meta{{color:#61716c;font-size:13px}}table{{width:100%;border-collapse:collapse;margin:12px 0}}th,td{{padding:9px;border-bottom:1px solid #e5ebe7;text-align:left;vertical-align:top;overflow-wrap:anywhere}}th{{background:#f5f8f6}}code{{font-size:12px;overflow-wrap:anywhere}}blockquote{{margin:0;white-space:pre-wrap;color:#53625e;font-size:13px}}.notice{{padding:12px;background:#f7faf8;border-left:3px solid #176b53}}@media print{{body{{margin:0;max-width:none}}.no-print{{display:none}}tr{{break-inside:avoid}}}}</style></head><body>
+<p class="meta">TRUSTCHAIN AI · DECISION PASSPORT · Generated {esc(datetime.now(timezone.utc).isoformat())}</p><h1>{esc(str(snapshot_case.get("title", "Expense decision")))}</h1>
+<p class="result">{esc(str(report.get("decision", "MANUAL_REVIEW")).replace("_", " "))}</p><p class="meta">Decision {esc(decision_id)} · Case {esc(str(report.get("case_id", "")))} · Score {esc(str(report.get("trust_score", "—")))} / 100 (heuristic; not a probability)</p>
+<p class="notice">{esc(" ".join(report.get("reasons", [])))}</p><h2>Audit and model route</h2><p>Independent audit: <strong>{esc(str(audit.get("verdict", "unknown")))}</strong>. Proposal provider: {esc(str(provider.get("proposal_provider", "deterministic")))}; model: {esc(str(provider.get("proposal_model", "none")))}.</p><ul>{findings}</ul><h2>Confidence components</h2><ul>{score_rows}</ul><p>Approval threshold: {esc(str(score.get("approve_threshold", "—")))}. Interpretation: heuristic score, not calibrated probability.</p>
+<h2>Evidence claims and source excerpts</h2><table><thead><tr><th>Fact</th><th>Value</th><th>Evidence ID</th><th>Page</th><th>Excerpt</th></tr></thead><tbody>{claim_rows or '<tr><td colspan="5">No extracted claims</td></tr>'}</tbody></table>
+<h2>Documents and integrity hashes</h2><table><thead><tr><th>Document</th><th>SHA-256</th><th>Extraction</th></tr></thead><tbody>{document_rows or '<tr><td colspan="3">No documents</td></tr>'}</tbody></table>
+<h2>Policy checks</h2><table><thead><tr><th>Policy</th><th>Status</th><th>Action</th><th>Explanation</th></tr></thead><tbody>{check_rows or '<tr><td colspan="4">No checks recorded</td></tr>'}</tbody></table>
+<h2>Conflicts and missing evidence</h2><ul>{conflicts}</ul><p>Missing evidence: {esc(", ".join(report.get("missing_evidence", [])) or "None recorded")}</p><h2>Decision reasons</h2><ul>{reasons}</ul>
+<h2>Workflow trace</h2><ol>{stage_rows or "<li>Stage timing was not recorded for this decision.</li>"}</ol><p>Policy hash: <code>{esc(str(provider.get("policy_hash", "")))}</code><br>Ledger event hash: <code>{esc(str(report.get("ledger_event_hash", "")))}</code><br>Input snapshot hash: <code>{esc(str(report.get("input_snapshot", {}).get("sha256", "")))}</code></p>
+<p class="meta">This report reflects the saved decision snapshot. Verify the ledger in the TrustChain workspace for current chain integrity.</p></body></html>'''
+    return HTMLResponse(body, headers={"Content-Disposition": f'attachment; filename="trustchain-passport-{decision_id}.html"'})
 
 @app.get("/api/v1/decisions/{decision_id}/audit")
 def get_audit(decision_id: str):

@@ -18,7 +18,7 @@ TrustChain AI extracts source-linked facts from expense documents, compares them
 Accounts-payable reviewers, finance operations, expense administrators, and internal auditors who need to explain and reproduce a reimbursement decision.
 
 **Technologies used**  
-React, TypeScript, Vite, FastAPI, Python, LangGraph, PostgreSQL, pgvector, SQLAlchemy, Alembic, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`), PyMuPDF, Tesseract OCR, React Flow, Docker Compose, and Nginx. An OpenAI Responses API proposal provider is optional; the default run uses the deterministic proposal path.
+React, TypeScript, Vite, FastAPI, Python, LangGraph, PostgreSQL, pgvector, SQLAlchemy, Alembic, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`), PyMuPDF, Tesseract OCR, React Flow, Docker Compose, and Nginx. Groq Chat Completions and OpenAI Responses API are optional proposal providers; the default run uses the deterministic proposal path.
 
 **Project ID, registration ID, participant name, and submission links**  
 Fill these from the participant's official registration. Do not publish a private demo password, API key, or other secret in the submission form.
@@ -27,10 +27,10 @@ Fill these from the participant's official registration. Do not publish a privat
 
 | Criterion | Weight | Evidence reviewers can inspect |
 | --- | ---: | --- |
-| Technical implementation | 25% | Run the Docker Compose stack, upload a document, inspect the persisted report, graph, outcome, replay, export, and hash-checked ledger. See the [demo runbook](DEMO_RUNBOOK.md) and [architecture](ARCHITECTURE.md). |
-| Innovation and originality | 20% | The proposal is independently audited against source claims; the final gate remains deterministic; verified feedback and evidence-linked attribution affect future issuer reliability; replay uses an immutable input snapshot. |
+| Technical implementation | 25% | Run the Docker Compose stack, upload a document, inspect the persisted report, graph, outcome, replay, decision passport, and hash-checked ledger. See the [demo runbook](DEMO_RUNBOOK.md) and [architecture](ARCHITECTURE.md). |
+| Innovation and originality | 20% | The proposal is independently audited against source claims; the final gate remains deterministic; verified feedback and evidence-linked attribution affect future issuer reliability; replay uses an immutable input snapshot; adversarial cases show prompt-injection resistance. |
 | Problem solving and impact | 20% | The workflow addresses explainability and reviewability for expense approvals. Impact claims are framed as intended value; no time-saved or real-world accuracy claim is made without field evidence. |
-| User experience | 15% | The responsive browser workspace supports document intake, a synthetic example, decision explanation, graph inspection, feedback, replay, and audit history. |
+| User experience | 15% | The responsive browser workspace supports guided synthetic scenarios, document intake, prioritized review actions, decision explanation, graph inspection, feedback, replay, and audit history. |
 | Scalability and feasibility | 10% | FastAPI, PostgreSQL/pgvector, migrations, S3-compatible storage, containerized deployment, readiness checks, and bounded extraction are implemented. The current single-operator access model is a disclosed limit. |
 | Presentation and demonstration | 10% | The editable deck follows the official slide order. The timed walkthrough stays within the submission form's five-minute video limit. |
 
@@ -41,7 +41,7 @@ The percentages above come from the [official rules](https://snh.hiringspectov.c
 1. Copy `.env.example` to `.env` if the local defaults are not already configured.
 2. Run `docker compose up --build` from the repository root and open `http://localhost:5173`.
 3. Sign in with the local `APP_DEMO_PASSWORD` from `.env` (`local-demo-change-me` when the sample configuration is used). This local value is development-only and must never be used for production.
-4. Click **Load synthetic sample**, then **Create case & analyze**. The browser uploads the fixture to the backend and runs the normal analysis flow; each load generates a unique invoice ID so earlier demo records cannot trigger a duplicate warning.
+4. In **Guided scenario lab**, choose **Clean approval**, **Payment conflict**, **Missing evidence**, or **Prompt injection**, then click **Create case & analyze**. Each case runs through the normal upload and analysis flow; the clean invoice receives a unique ID to avoid duplicate warnings from earlier demo runs.
 5. Compare extracted claims with the displayed source excerpts. Confirm or flag them, then create a new decision to apply the review; the earlier snapshot stays preserved.
 6. Follow the [demo runbook](DEMO_RUNBOOK.md) to inspect the graph, trace, feedback, replay, and ledger.
 
@@ -49,9 +49,9 @@ To exercise the same upload, analysis, source review, and reanalysis path withou
 
 ## Reproducible evaluation
 
-Run `docker compose run --rm --no-deps backend python /app/evaluations/run.py`. On the checked-in `synthetic_v2.jsonl` set, the full deterministic gate matched all 100 expected labels: 26 APPROVE, 59 MANUAL_REVIEW, and 15 REJECT. Contradiction precision, recall, and F1 were each 1.00; policy-only accuracy was 0.73 and policy plus contradictions was 1.00. The measured citation-ID validity was 1.00 for the full deterministic configuration.
+Run `docker compose run --rm --no-deps backend python /app/evaluations/run.py`. On the checked-in `synthetic_v2.jsonl` set, the full deterministic gate matched all 100 expected labels: 26 APPROVE, 59 MANUAL_REVIEW, and 15 REJECT. Contradiction precision, recall, and F1 were each 1.00; policy-only accuracy was 0.73 and policy plus contradictions was 1.00. The measured citation-ID validity was 1.00 for the full deterministic configuration. Human-labeled retrieval and answer-grounding metrics, hosted-provider latency/cost/tokens, and confidence calibration remain unmeasured until their labeled or captured records are supplied; see [`docs/EVALUATION.md`](../docs/EVALUATION.md).
 
-These are results on a generated, rule-aligned synthetic fixture set. They do not measure real claim distributions, extraction quality, OpenAI model quality, calibrated probabilities, or production accuracy. The full gate also scored 1.00 on this same set, so the audit and confidence layers add traceability and fail-closed controls rather than a measured accuracy increase here. The evaluator's 0.04 ms median is the deterministic in-process fixture path only, not end-to-end request latency.
+These are results on a generated, rule-aligned synthetic fixture set. They do not measure real claim distributions, extraction quality, hosted-model quality, calibrated probabilities, or production accuracy. The full gate also scored 1.00 on this same set, so the audit and confidence layers add traceability and fail-closed controls rather than a measured accuracy increase here. The evaluator's 0.04 ms median is the deterministic in-process fixture path only, not end-to-end request latency.
 
 One local authenticated smoke run on 5 December 2026 completed in 2.2 seconds. It included sign-in, case creation, upload and extraction, initial analysis, review of three expected synthetic claims against their fixture values, reanalysis, evidence graph, timeline, JSON export, and ledger verification. This is one observation on the demo host, not a benchmark or production latency claim. Re-run `python submission/demo_smoke.py` to measure the current machine.
 
@@ -65,5 +65,5 @@ Read [AI and data disclosure](AI_AND_DATA_DISCLOSURE.md) before submitting. It d
 - Add the public source repository URL and a viewable Drive presentation/PDF link.
 - Record an original demo video of at most five minutes and confirm the link opens without access requests.
 - Fill in the participant's truthful project-origin, individual-work, and AI-assistance disclosure.
-- If enabling OpenAI, record the exact configured provider/model, representative token usage, and request latency from the actual run. The application does not currently persist provider token usage.
+- If enabling Groq or OpenAI, record the exact configured provider/model and actual token usage and request latency returned by the provider. Missing token-usage fields remain unknown; do not estimate them.
 - Keep synthetic benchmark claims scoped to the checked-in fixture set and identify the single-operator limitation during review.

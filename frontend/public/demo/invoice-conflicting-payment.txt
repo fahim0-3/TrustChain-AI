@@ -1,0 +1,5 @@
+Invoice ID: INV-DEMO-CONFLICT
+Vendor: Example Office Supplies
+Date: 2026-12-01
+Category: office supplies
+Total: INR 1250.00

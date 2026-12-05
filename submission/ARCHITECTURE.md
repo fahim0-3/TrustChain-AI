@@ -13,7 +13,7 @@ flowchart LR
   NORM --> WF[Bounded LangGraph workflow]
   PG --> WF
   WF --> POL[Deterministic policy and contradiction checks]
-  WF --> PROP[Deterministic proposal or optional OpenAI proposer]
+  WF --> PROP[Deterministic proposal or optional Groq/OpenAI proposer]
   POL --> AUD[Independent audit and heuristic score]
   PROP --> AUD
   AUD --> GATE[Deterministic final gate]
@@ -31,7 +31,7 @@ flowchart LR
 
 ## Decision record
 
-The stored report captures the final and proposed decisions, cited evidence, policy checks, contradictions, missing evidence, independent audit findings, score components, workflow stages, and provider metadata. The graph projects source documents, claims, policies, findings, audits, outcomes, attributions, and replay lineage. JSON export preserves a machine-readable trace; append-only ledger events are hash chained and can be verified.
+The stored report captures the final and proposed decisions, cited evidence, policy checks, contradictions, missing evidence, independent audit findings, score components, workflow stages, and provider metadata, including actual token usage when the provider returns it. The graph projects source documents, claims, policies, findings, audits, outcomes, attributions, and replay lineage. JSON export preserves a machine-readable trace; a printable decision passport packages the case explanation and provenance; append-only ledger events are hash chained and can be verified.
 
 ## Trust boundary
 

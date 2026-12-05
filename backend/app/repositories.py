@@ -29,6 +29,46 @@ def list_sources(db: Session) -> list[dict]:
             for row in rows]
 
 
+def source_reliability_detail(db: Session, source_id: str) -> dict | None:
+    source = db.get(EvidenceSource, source_id)
+    if source is None:
+        return None
+    row = db.scalar(select(SourceReliability).where(SourceReliability.source_key == f"source:{source_id}"))
+    alpha, beta = (row.alpha, row.beta) if row else (9.0, 1.0)
+    updates = []
+    ledger_rows = db.scalars(select(LedgerEvent).where(
+        LedgerEvent.event_type.in_(["OUTCOME_VERIFIED", "ERROR_ATTRIBUTED"])
+    ).order_by(LedgerEvent.sequence_no.desc()).limit(200)).all()
+    for event in ledger_rows:
+        payload = json.loads(event.payload_canonical_json)
+        if event.event_type == "OUTCOME_VERIFIED" and payload.get("reliability_updated"):
+            evidence_ids = payload.get("evidence", [])
+            direction = "increase" if payload.get("matches_prediction") else None
+            reason = "Verified outcome matched the recorded decision"
+        elif event.event_type == "ERROR_ATTRIBUTED" and payload.get("reliability_updated"):
+            evidence_ids = payload.get("reliability_sources", [])
+            direction = "decrease"
+            reason = "Verified source failure attribution"
+        else:
+            continue
+        if direction and source_id in set(evidence_source_keys(db, evidence_ids).values()):
+            updates.append({"event_type": event.event_type, "occurred_at": event.created_at.isoformat(),
+                            "decision_id": payload.get("decision_id"), "direction": direction,
+                            "reason": reason})
+            if len(updates) == 10:
+                break
+    return {"source_id": source.id, "reference": source.reference,
+            "display_name": source.display_name,
+            "reliability": round(alpha / (alpha + beta), 4) if alpha + beta else None,
+            "observed_successes": max(0, int(alpha - 9.0)),
+            "observed_failures": max(0, int(beta - 1.0)),
+            "observed_outcomes": max(0, int(alpha - 9.0)) + max(0, int(beta - 1.0)),
+            "prior": {"alpha": 9, "beta": 1},
+            "last_update_reason": row.last_update_reason if row else "No verified outcomes yet; showing the initial prior.",
+            "updated_at": row.updated_at.isoformat() if row else None,
+            "history": updates}
+
+
 def source_reliability(db: Session, source_ids: set[str]) -> dict[str, float]:
     if not source_ids:
         return {}

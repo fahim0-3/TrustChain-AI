@@ -9,11 +9,13 @@ The project targets SNH'26 AI challenge **SNH-AI-05: TrustChain AI: Self-Auditin
 1. Copy `.env.example` to `.env` if you want to override defaults.
 2. Run `docker compose up --build`.
 3. Open `http://localhost:5173`; API docs are at `http://localhost:8001/docs`.
-4. Sign in with `APP_DEMO_PASSWORD` from `.env` (the sample local value is `local-demo-change-me`). In the review form, click **Load synthetic sample** and then **Create case & analyze** to run a real upload and analysis against the bundled fixture.
+4. Sign in with `APP_DEMO_PASSWORD` from `.env` (the sample local value is `local-demo-change-me`). In the **Guided scenario lab**, choose a synthetic case and click **Create case & analyze** to run it through the normal upload and analysis workflow.
 
 The sample password and database/object-store credentials are for local development only. Never use them in a public deployment.
 
 The browser uses same-origin `/api` and `/health` paths. Vite proxies those requests to the backend service in Compose (or to `http://localhost:8001` when running Vite directly). For a separately hosted API, set `VITE_API_BASE_URL` to its origin and allow the frontend origin in `CORS_ORIGINS`.
+
+The workspace includes a prioritized human-review queue, four synthetic judge scenarios, source-linked reports, a printable decision passport, issuer outcome history, workflow/provider transparency, and counterfactual replay. Calibration, retrieval relevance, answer grounding, and hosted-provider cost/latency/token metrics appear only when sufficient verified labels or actual provider measurements exist; see [`docs/EVALUATION.md`](docs/EVALUATION.md).
 
 ## Runtime configuration
 

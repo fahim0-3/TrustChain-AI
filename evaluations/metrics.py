@@ -148,7 +148,7 @@ def provider_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize captured provider runs; costs and latency are caller supplied measurements."""
     if not records:
         return {"provider_call_count": 0, "fallback_count": 0, "fallback_rate": None,
-                "success_rate": None, "latency_ms": None, "total_cost_usd": None,
+                "success_rate": None, "latency_ms": None, "total_cost_usd": None, "total_tokens": None,
                 "scope": "no provider-run records supplied; deterministic benchmark does not call an LLM"}
     records = [
         row["provider_run_measurement"]
@@ -159,13 +159,87 @@ def provider_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
                     row.get("provider_used") != row.get("provider_requested") for row in records)
     latencies = [float(row["latency_ms"]) for row in records if row.get("latency_ms") is not None]
     costs = [float(row["cost_usd"]) for row in records if row.get("cost_usd") is not None]
+    def reported_tokens(row: dict[str, Any]) -> int | None:
+        usage = row.get("token_usage") or row.get("provider_usage") or {}
+        if not isinstance(usage, dict):
+            return None
+        count = usage.get("total_tokens") if isinstance(usage, dict) else None
+        if count is None and isinstance(usage, dict):
+            parts = [usage.get(key) for key in ("input_tokens", "output_tokens")]
+            count = sum(value for value in parts if isinstance(value, (int, float))) if any(
+                isinstance(value, (int, float)) for value in parts) else None
+        return int(count) if isinstance(count, (int, float)) else None
+
+    token_counts = [count for row in records if (count := reported_tokens(row)) is not None]
     statuses = [row["success"] for row in records if isinstance(row.get("success"), bool)]
-    return {
+    result = {
         "provider_call_count": len(records), "fallback_count": fallbacks,
         "fallback_rate": round(fallbacks / len(records), 4),
         "success_rate": round(sum(statuses) / len(statuses), 4) if statuses else None,
         "latency_ms": {"p50": round(percentile(latencies, .50), 2),
                        "p95": round(percentile(latencies, .95), 2)} if latencies else None,
         "total_cost_usd": round(sum(costs), 6) if costs else None,
+        "total_tokens": sum(token_counts) if token_counts else None,
         "scope": "provider run records; latency, cost, and success are supplied by the collector",
     }
+    by_provider: dict[str, list[dict[str, Any]]] = {}
+    for row in records:
+        by_provider.setdefault(str(row.get("provider_requested") or "unknown"), []).append(row)
+    result["by_requested_provider"] = {
+        provider: {
+            "calls": len(rows),
+            "success_rate": round(sum(row["success"] for row in rows if isinstance(row.get("success"), bool)) /
+                                   sum(isinstance(row.get("success"), bool) for row in rows), 4)
+                           if any(isinstance(row.get("success"), bool) for row in rows) else None,
+            "fallback_rate": round(sum(bool(row.get("fallback_reason")) or
+                                        row.get("provider_used") != row.get("provider_requested")
+                                        for row in rows) / len(rows), 4),
+            "latency_ms": {"p50": round(percentile([float(row["latency_ms"]) for row in rows
+                                                     if row.get("latency_ms") is not None], .50), 2),
+                           "p95": round(percentile([float(row["latency_ms"]) for row in rows
+                                                     if row.get("latency_ms") is not None], .95), 2)}
+                          if any(row.get("latency_ms") is not None for row in rows) else None,
+            "total_cost_usd": round(sum(float(row["cost_usd"]) for row in rows
+                                         if row.get("cost_usd") is not None), 6)
+                               if any(row.get("cost_usd") is not None for row in rows) else None,
+            "total_tokens": sum(count for row in rows if (count := reported_tokens(row)) is not None) or None,
+        }
+        for provider, rows in sorted(by_provider.items())
+    }
+    return result
+
+
+def retrieval_metrics(records: list[dict[str, Any]], k: int = 5) -> dict[str, Any]:
+    """Score reviewer-labeled retrieval results without judging relevance with a model."""
+    if k < 1:
+        raise ValueError("retrieval K must be at least 1")
+    if not records:
+        return {"query_count": 0, "k": k, "precision_at_k": None, "recall_at_k": None,
+                "f1_at_k": None, "hit_rate": None, "mean_reciprocal_rank": None,
+                "scope": "not measured; supply human-labeled retrieval annotations"}
+    totals = {"precision": 0.0, "recall": 0.0, "f1": 0.0, "hit": 0.0, "rr": 0.0}
+    for index, row in enumerate(records):
+        expected = row.get("relevant_evidence_ids")
+        retrieved = row.get("retrieved_evidence_ids")
+        if not isinstance(expected, list) or not isinstance(retrieved, list):
+            raise ValueError(f"retrieval annotation {index + 1}: expected and retrieved IDs must be lists")
+        if not all(isinstance(value, str) and value for value in expected + retrieved):
+            raise ValueError(f"retrieval annotation {index + 1}: evidence IDs must be non-empty strings")
+        relevant = set(expected)
+        ranked = list(dict.fromkeys(retrieved))[:k]
+        hits = relevant.intersection(ranked)
+        precision = len(hits) / k
+        recall = len(hits) / len(relevant) if relevant else 1.0
+        totals["precision"] += precision
+        totals["recall"] += recall
+        totals["f1"] += 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        totals["hit"] += bool(hits)
+        totals["rr"] += 1 / (min(ranked.index(item) for item in hits) + 1) if hits else 0.0
+    count = len(records)
+    precision, recall = totals["precision"] / count, totals["recall"] / count
+    return {"query_count": count, "k": k, "precision_at_k": round(precision, 4),
+            "recall_at_k": round(recall, 4),
+            "f1_at_k": round(totals["f1"] / count, 4),
+            "hit_rate": round(totals["hit"] / count, 4),
+            "mean_reciprocal_rank": round(totals["rr"] / count, 4),
+            "scope": "human-labeled evidence IDs; K is the number of retrieved IDs supplied per query"}
