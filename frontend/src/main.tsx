@@ -4,6 +4,7 @@ import { ShieldCheck, FilePlus2, Activity, RefreshCw, ClipboardList } from 'luci
 import { ReactFlow, Background, Controls, type Node, type Edge } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import './style.css';
+import './theme.css';
 
 const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const API = `${API_ORIGIN}/api/v1`;
@@ -63,7 +64,9 @@ const demoScenarios = [
 function App() {
   const uploadInput = React.useRef<HTMLInputElement>(null);
   const [session, setSession] = React.useState(sessionStorage.getItem(sessionKey) || '');
+  const [username, setUsername] = React.useState('workspace');
   const [password, setPassword] = React.useState('');
+  const [currentUser, setCurrentUser] = React.useState<{username:string;role:'submitter'|'reviewer'|'admin';organization_id:string}|null>(null);
   const [activeView, setActiveView] = React.useState<'overview' | 'queue' | 'ledger'>('overview');
   const [loginError, setLoginError] = React.useState('');
   const [title, setTitle] = React.useState('');
@@ -139,6 +142,9 @@ function App() {
   React.useEffect(() => {
     const onExpired = () => {
       setSession('');
+      setCurrentUser(null);
+      setActiveView('overview');
+      setCaseId(''); setGraph(null); setTimeline([]); setReviewQueue([]); setLedgerEvents([]);
       setReport(null);
       setClaims([]);
       setLoginError('Your session expired. Sign in again.');
@@ -148,6 +154,9 @@ function App() {
   }, []);
   React.useEffect(() => {
     if (!session) return;
+    apiFetch(`${API}/auth/me`).then(async response => {
+      if (response.ok) setCurrentUser(await response.json());
+    }).catch(() => setCurrentUser(null));
     apiFetch(`${API}/sources`).then(async response => {
       if (!response.ok) throw new Error('Could not load registered sources');
       const items: RegisteredSource[] = await response.json();
@@ -288,11 +297,12 @@ function App() {
     event.preventDefault();
     setLoginError('');
     try {
-      const response = await fetch(`${API}/auth/session`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password})});
+      const response = await fetch(`${API}/auth/session`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({username, password})});
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Sign-in failed');
       sessionStorage.setItem(sessionKey, data.access_token);
       setSession(data.access_token);
+      setCurrentUser(data.user);
       setPassword('');
       await refreshStatus();
     } catch (error) { setLoginError(error instanceof Error ? error.message : 'Could not sign in.'); }
@@ -301,6 +311,10 @@ function App() {
   function signOut() {
     sessionStorage.removeItem(sessionKey);
     setSession('');
+    setCurrentUser(null);
+    setActiveView('overview');
+    setCaseId(''); setGraph(null); setTimeline([]); setReviewQueue([]); setLedgerEvents([]);
+    setSources([]); setSourceReliability({});
     setReport(null);
     setClaims([]);
   }
@@ -652,16 +666,17 @@ function App() {
   }
   if (!session) return <main className="auth-shell"><form className="auth-card" onSubmit={signIn}>
     <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
-    <h1>Workspace sign in</h1><p>Enter the workspace password to open this review workspace.</p>
-    <label>Workspace password<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label>
+    <h1>Workspace sign in</h1><p>Sign in with your assigned TrustChain account.</p>
+    <label>Username<input autoComplete="username" value={username} onChange={event => setUsername(event.target.value)} required /></label>
+    <label>Password<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} required /></label>
     <button type="submit">Sign in</button>{loginError && <p role="alert" className="login-error">{loginError}</p>}
-    <small>Workspace access is configured by the deployment administrator.</small>
+    <small>Ask your workspace administrator for an assigned role account. Local demo credentials are in the README.</small>
   </form></main>;
   return <main>
     <aside>
       <div className="brand"><ShieldCheck/><span>TrustChain<span className="light"> AI</span></span></div>
-      <nav><button type="button" className={`nav-button ${activeView === 'overview' ? 'active' : ''}`} onClick={() => setActiveView('overview')}><Activity/> Overview</button><button type="button" className={`nav-button ${activeView === 'queue' ? 'active' : ''}`} onClick={showReviewQueue}><ClipboardList/> Review queue</button><button type="button" className="nav-button" onClick={() => {setActiveView('overview'); document.getElementById('new-decision')?.scrollIntoView({behavior:'smooth'});}}><FilePlus2/> New decision</button><button type="button" className={`nav-button ${activeView === 'ledger' ? 'active' : ''}`} onClick={showLedger}><RefreshCw/> Audit ledger</button></nav>
-      <div className="sidefoot">Evidence first. Decisions you can inspect.</div>
+      <nav><button type="button" className={`nav-button ${activeView === 'overview' ? 'active' : ''}`} onClick={() => setActiveView('overview')}><Activity/> Overview</button>{currentUser?.role !== 'submitter' && <button type="button" className={`nav-button ${activeView === 'queue' ? 'active' : ''}`} onClick={showReviewQueue}><ClipboardList/> Review queue</button>}<button type="button" className="nav-button" onClick={() => {setActiveView('overview'); document.getElementById('new-decision')?.scrollIntoView({behavior:'smooth'});}}><FilePlus2/> New decision</button>{currentUser?.role === 'admin' && <button type="button" className={`nav-button ${activeView === 'ledger' ? 'active' : ''}`} onClick={showLedger}><RefreshCw/> Audit ledger</button>}</nav>
+      <div className="sidefoot">{currentUser?.username} · {currentUser?.role}<br/>Evidence first. Decisions you can inspect.</div>
     </aside>
     <section className="content">
       <header><div><small>TRUST & CONTROL / WORKSPACE</small><h1>{activeView === 'overview' ? 'Decision intelligence' : activeView === 'queue' ? 'Prioritized review queue' : 'Audit ledger'}</h1><p>{activeView === 'overview' ? 'Review expense claims against their evidence and policy.' : activeView === 'queue' ? 'Work cases in risk order, with each ranking reason visible.' : 'Inspect the append-only event chain and verify its integrity.'}</p></div><div className="header-actions"><span className="pill"><i/> {healthy ? 'SYSTEM READY' : 'SYSTEM UNAVAILABLE'}</span><button className="secondary-button" onClick={signOut}>Sign out</button></div></header>
@@ -715,7 +730,7 @@ function App() {
           <label>Evidence documents<input ref={uploadInput} type="file" multiple accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={e => setFiles(Array.from(e.target.files || []))}/></label>
           <label>Document issuer<select value={documentSource} onChange={e => setDocumentSource(e.target.value)}><option value="">Unregistered · this upload only</option>{sources.map(source => <option key={source.id} value={source.id}>{source.display_name} · {source.reference}</option>)}</select></label>
           <p className="hint">Select an issuer you have verified. Its outcome history informs future reviews. This selection applies to all documents in this upload.</p>
-          <details className="structured-entry"><summary>Register an issuer</summary><label>Source reference<input value={sourceReference} onChange={e => setSourceReference(e.target.value)} placeholder="e.g. supplier-account-104" maxLength={160}/></label><label>Display name<input value={sourceName} onChange={e => setSourceName(e.target.value)} placeholder="e.g. Acme Services" maxLength={160}/></label><button type="button" disabled={busy || !sourceReference.trim() || !sourceName.trim()} onClick={registerSource}>Register issuer</button></details>
+          {currentUser?.role === 'admin' && <details className="structured-entry"><summary>Register an issuer</summary><label>Source reference<input value={sourceReference} onChange={e => setSourceReference(e.target.value)} placeholder="e.g. supplier-account-104" maxLength={160}/></label><label>Display name<input value={sourceName} onChange={e => setSourceName(e.target.value)} placeholder="e.g. Acme Services" maxLength={160}/></label><button type="button" disabled={busy || !sourceReference.trim() || !sourceName.trim()} onClick={registerSource}>Register issuer</button></details>}
           <label>Payment record source<select value={paymentSource} onChange={e => setPaymentSource(e.target.value)}><option value="">Unregistered · this record only</option>{sources.map(source => <option key={source.id} value={source.id}>{source.display_name} · {source.reference}</option>)}</select></label>
           {files.length > 0 && <p className="hint">{files.length} document{files.length === 1 ? '' : 's'} selected: {files.map(selected => selected.name).join(', ')}</p>}
           <details className="structured-entry"><summary>Add structured payment record <span>(optional)</span></summary><div className="structured-grid"><label>Vendor<input value={paymentVendor} onChange={e => setPaymentVendor(e.target.value)} placeholder="e.g. Acme Services"/></label><label>Invoice ID<input value={paymentInvoiceId} onChange={e => setPaymentInvoiceId(e.target.value)} placeholder="e.g. INV-1042"/></label><label>Payment amount<input inputMode="decimal" value={paymentAmount} onChange={e => setPaymentAmount(e.target.value)} placeholder="e.g. 1250.00"/></label><label>Currency<select value={paymentCurrency} onChange={e => setPaymentCurrency(e.target.value)}><option value="INR">INR · Indian rupee</option><option value="USD">USD · US dollar</option><option value="EUR">EUR · Euro</option><option value="GBP">GBP · Pound sterling</option></select></label><label>Payment status<select value={paymentStatus} onChange={e => setPaymentStatus(e.target.value)}><option value="">Not provided</option><option value="paid">Paid</option><option value="pending">Pending</option><option value="unpaid">Unpaid</option></select></label></div></details>
@@ -744,7 +759,7 @@ function App() {
         </article>
       </div>
       {report && <article className="panel trace-panel"><div className="panelhead"><div><small>AI AND PIPELINE TRANSPARENCY</small><h2>How this decision was produced</h2></div><Activity/></div><div className="trace-summary"><div><small>PROPOSAL ROUTE</small><strong>{report.proposal?.provider_id || report.versions?.proposal_provider || 'deterministic'}</strong><span>{report.proposal?.model_id || report.versions?.proposal_model || 'No hosted model call'}</span></div><div><small>PROVIDER RESULT</small><strong>{report.proposal?.provider_fallback_reason ? 'Skipped or fell back' : report.proposal?.provider_id && report.proposal.provider_id!=='deterministic' ? 'Provider returned' : 'Deterministic path'}</strong><span>{report.proposal?.provider_fallback_reason || (report.proposal?.provider_usage?.total_tokens != null ? `${report.proposal.provider_usage.total_tokens} tokens reported by provider` : 'No provider token usage reported')}</span></div><div><small>INDEPENDENT CHECK</small><strong>{report.audit.verdict}</strong><span>Final gate: {report.decision.replaceAll('_',' ')}</span></div></div><ol className="workflow-trace">{(report.workflow_stage_timings_ms || []).map(stage=><li key={stage.stage}><span>{stage.stage.replaceAll('_',' ')}</span><strong>{stage.duration_ms} ms</strong><small>{stage.status}</small></li>)}</ol><p className="hint">Hosted inference is optional. This panel reports only metadata returned by the configured provider; missing token usage stays unreported.</p></article>}
-      {report && <article className="panel verification-panel"><div className="panelhead"><div><small>SOURCE REVIEW</small><h2>Confirm extracted facts</h2></div><ShieldCheck/></div>
+      {currentUser && currentUser.role !== 'submitter' && report && <article className="panel verification-panel"><div className="panelhead"><div><small>SOURCE REVIEW</small><h2>Confirm extracted facts</h2></div><ShieldCheck/></div>
         <p className="hint">Compare each extracted value with its source excerpt. Your review is added to the audit ledger. A changed review leaves the current decision untouched until you create a new one.</p>
         {verificationChanged && <div className="stale-decision" role="status"><strong>The displayed decision uses an earlier evidence review.</strong><span>Record a new decision to apply the current claim statuses. The earlier decision remains in history.</span><button type="button" disabled={busy} onClick={() => void reanalyzeReviewedCase()}>Create new decision from reviewed evidence</button></div>}
         {claims.length ? <div className="claim-review-list">{claims.map(claim => <section className="claim-review" key={claim.claim_id}>
@@ -756,7 +771,7 @@ function App() {
         </section>)}</div> : <p className="muted">No extracted claims are available to verify. Add readable evidence or provide structured records.</p>}
         {notice && <p className="notice" role="status">{notice}</p>}
       </article>}
-      {report && !verificationChanged && <article className="panel learning-panel"><div className="panelhead"><div><small>LEARNING & INVESTIGATION</small><h2>Verify and replay</h2></div><RefreshCw/></div>
+      {currentUser && currentUser.role !== 'submitter' && report && !verificationChanged && <article className="panel learning-panel"><div className="panelhead"><div><small>LEARNING & INVESTIGATION</small><h2>Verify and replay</h2></div><RefreshCw/></div>
         <div className="learning-grid"><section><h3>Verified outcome</h3><label>Confirmed result<select value={verifiedDecision} onChange={event => setVerifiedDecision(event.target.value as Report['decision'])}><option value="APPROVE">Approve</option><option value="REJECT">Reject</option><option value="MANUAL_REVIEW">Manual review</option></select></label><button disabled={busy || outcomeMatches !== null} onClick={submitFeedback}>{outcomeMatches === null ? 'Record verified outcome' : 'Outcome recorded'}</button>{outcomeMatches !== null && <p className="hint">{outcomeMatches ? 'Confirmed outcome matches the recorded decision.' : 'Confirmed outcome differs. Record an evidence-based error attribution below.'}</p>}</section>
         <section><h3>Counterfactual replay</h3><label>Claim to correct<select value={replayClaimId} onChange={event => setReplayClaimId(event.target.value)}><option value="">Select a claim</option>{claims.map(claim => <option key={claim.claim_id} value={claim.claim_id}>{claim.field_name}: {String(claim.value)}</option>)}</select></label><label>Corrected value<input value={replayValue} onChange={event => setReplayValue(event.target.value)} placeholder="Enter corrected evidence value"/></label><button disabled={busy || !replayClaimId || !replayValue.trim()} onClick={runReplay}>Run replay</button></section></div>
         {replayResult && <section className="replay-comparison"><div><small>ORIGINAL DECISION</small><strong className={`decision ${report.decision}`}>{report.decision.replaceAll('_',' ')}</strong><span>Score {report.trust_score}</span></div><div className="replay-arrow">→</div><div><small>REPLAY RESULT</small><strong className={`decision ${replayResult.decision}`}>{replayResult.decision.replaceAll('_',' ')}</strong><span>Score {replayResult.trust_score} · {replayResult.replay?.change_detected ? 'decision changed' : 'decision unchanged'}</span></div><div className="replay-diff"><strong>Changed evidence</strong>{replayResult.replay?.overrides.map(item=><p key={item.field_name}>{item.field_name.replaceAll('_',' ')}: <code>{String(item.original_value)}</code> → <code>{String(item.normalized_value_json.value)}</code></p>)}<strong>Next review action</strong><p>{replayResult.missing_evidence.length ? `Provide: ${replayResult.missing_evidence.join(', ')}.` : replayResult.contradictions.length ? 'Resolve the remaining conflicting source evidence.' : replayResult.decision==='MANUAL_REVIEW' ? replayResult.reasons.join(' ') : 'The replay passed its configured checks; the original record remains unchanged.'}</p></div></section>}

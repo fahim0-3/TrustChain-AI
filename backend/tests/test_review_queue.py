@@ -67,7 +67,8 @@ class ReviewQueuePriorityTests(unittest.TestCase):
                             for reason in payload["items"][0]["risk_reasons"]))
 
     def test_review_update_saves_status_assignment_note_and_ledger_event(self):
-        case = SimpleNamespace(id="case-1", review_status="OPEN", assigned_to=None,
+        case = SimpleNamespace(id="case-1", organization_id="demo", created_by=None,
+                               review_status="OPEN", assigned_to=None,
                                review_note="", review_updated_at=datetime(2026, 12, 1, tzinfo=timezone.utc))
         db = MagicMock()
         db.get.return_value = case

@@ -40,7 +40,7 @@ The percentages above come from the [official rules](https://snh.hiringspectov.c
 
 1. Copy `.env.example` to `.env` if the local defaults are not already configured.
 2. Run `docker compose up --build` from the repository root and open `http://localhost:5173`.
-3. Sign in with the local `APP_DEMO_PASSWORD` from `.env` (`local-demo-change-me` when the sample configuration is used). This local value is development-only and must never be used for production.
+3. Sign in with a local role account from `.env.example`: `demo-submitter` / `demo-submit-change-me`, `demo-reviewer` / `demo-review-change-me`, or `demo-admin` / `demo-admin-change-me`. The `workspace` / `local-demo-change-me` login is retained for the headless smoke script. These sample credentials are development-only and must never be used for production.
 4. In **Guided scenario lab**, choose **Clean approval**, **Payment conflict**, **Missing evidence**, or **Prompt injection**, then click **Create case & analyze**. Each case runs through the normal upload and analysis flow; the clean invoice receives a unique ID to avoid duplicate warnings from earlier demo runs.
 5. Compare extracted claims with the displayed source excerpts. Confirm or flag them, then create a new decision to apply the review; the earlier snapshot stays preserved.
 6. Follow the [demo runbook](DEMO_RUNBOOK.md) to inspect the graph, trace, feedback, replay, and ledger.

@@ -13,6 +13,8 @@ class Case(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     title: Mapped[str] = mapped_column(String(160))
     claim_type: Mapped[str] = mapped_column(String(80), default="expense_reimbursement")
+    organization_id: Mapped[str] = mapped_column(String(80), default="demo", index=True)
+    created_by: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     review_status: Mapped[str] = mapped_column(String(20), default="OPEN", server_default="OPEN", index=True)
     assigned_to: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -73,6 +75,7 @@ class LedgerEvent(Base):
     __tablename__ = "ledger_events"
     sequence_no: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     event_type: Mapped[str] = mapped_column(String(80))
+    organization_id: Mapped[str] = mapped_column(String(80), default="demo", index=True)
     entity_id: Mapped[str] = mapped_column(String(36), index=True)
     payload_canonical_json: Mapped[str] = mapped_column(Text)
     previous_hash: Mapped[str] = mapped_column(String(64))
@@ -167,6 +170,7 @@ class Attribution(Base):
 class EvidenceSource(Base):
     __tablename__ = "evidence_sources"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    organization_id: Mapped[str] = mapped_column(String(80), default="demo", index=True)
     reference: Mapped[str] = mapped_column(String(160), unique=True)
     display_name: Mapped[str] = mapped_column(String(160))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

@@ -12,6 +12,13 @@ from app.main import app, issue_session, validate_runtime_config
 class ApiSecurityTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
+        db = MagicMock()
+        db.get.return_value = None
+        session_context = MagicMock()
+        session_context.__enter__.return_value = db
+        session_patcher = patch("app.main.SessionLocal", return_value=session_context)
+        session_patcher.start()
+        self.addCleanup(session_patcher.stop)
 
     def test_protected_route_requires_auth_and_returns_correlation_id(self):
         response = self.client.get("/api/v1/dashboard/metrics")
@@ -125,7 +132,10 @@ class ApiSecurityTests(unittest.TestCase):
     def test_case_timeline_returns_chronological_safe_event_metadata(self):
         case = {"id": "case-1", "title": "Review", "documents": [], "claims": []}
         db = MagicMock()
-        db.get.return_value = SimpleNamespace(created_at=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        db.get.return_value = SimpleNamespace(
+            created_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            organization_id="demo", created_by=None,
+        )
         db.scalars.side_effect = [
             SimpleNamespace(all=lambda: []),
             SimpleNamespace(all=lambda: []),
@@ -174,6 +184,7 @@ class ApiSecurityTests(unittest.TestCase):
         case = {"id": "case-1", "created_at": "2026-12-01T00:00:00+00:00",
                 "documents": [], "claims": []}
         db = MagicMock()
+        db.get.return_value = None
         session_context = MagicMock()
         session_context.__enter__.return_value = db
         with (

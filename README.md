@@ -9,7 +9,7 @@ The project targets SNH'26 AI challenge **SNH-AI-05: TrustChain AI: Self-Auditin
 1. Copy `.env.example` to `.env` if you want to override defaults.
 2. Run `docker compose up --build`.
 3. Open `http://localhost:5173`; API docs are at `http://localhost:8001/docs`.
-4. Sign in with `APP_DEMO_PASSWORD` from `.env` (the sample local value is `local-demo-change-me`). In the **Guided scenario lab**, choose a synthetic case and click **Create case & analyze** to run it through the normal upload and analysis workflow.
+4. Sign in with one of the demo accounts configured in `.env.example`: `demo-submitter` / `demo-submit-change-me`, `demo-reviewer` / `demo-review-change-me`, or `demo-admin` / `demo-admin-change-me`. The `workspace` reviewer account uses `local-demo-change-me` in the sample `APP_USERS_JSON`; if you remove that setting, it uses `APP_DEMO_PASSWORD`. In the **Guided scenario lab**, choose a synthetic case and click **Create case & analyze** to run it through the normal upload and analysis workflow.
 
 The sample password and database/object-store credentials are for local development only. Never use them in a public deployment.
 
@@ -21,7 +21,7 @@ The workspace includes a prioritized human-review queue, four synthetic judge sc
 
 `MAX_UPLOAD_MB` controls the upload limit from 1 to 100 MB. The readiness endpoint checks both PostgreSQL and the configured object-storage backend and returns HTTP 503 while either dependency is unavailable.
 
-For local use, keep `APP_ENV=development`. Production startup requires an `APP_DEMO_PASSWORD` of at least 16 characters, an `APP_SECRET` of at least 32 characters, and HTTPS-only `CORS_ORIGINS`; placeholder values fail startup. Use deployment secret management for those values. The app remains a single-user workspace and needs deployment-level identity, isolation, TLS termination, backups, and monitoring before public exposure; see [the deployment boundary](docs/SECURITY_AND_DEPLOYMENT.md).
+For local use, keep `APP_ENV=development`. `APP_USERS_JSON` configures named users, their `submitter`, `reviewer`, or `admin` role, and their organization ID. Case, decision, source, dashboard, review-queue, and ledger reads are scoped to that organization; submitters can access only their own cases. Production requires individually configured strong account passwords, an `APP_DEMO_PASSWORD` of at least 16 characters, an `APP_SECRET` of at least 32 characters, and HTTPS-only `CORS_ORIGINS`; placeholder values fail startup. Accounts are configured through environment secrets rather than managed in the UI. Use deployment secret management for production values; see [the deployment boundary](docs/SECURITY_AND_DEPLOYMENT.md).
 
 For production Compose, set a unique `POSTGRES_PASSWORD` and a matching password in `DATABASE_URL`. If S3 storage is enabled, use non-default object-store credentials. Compose host ports bind to loopback for local access; a deployment ingress must provide HTTPS and keep database and object-store services on private networks.
 

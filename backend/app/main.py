@@ -6,12 +6,15 @@ import os
 import secrets
 import uuid
 import time
+import base64
 import logging
+import re
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
@@ -91,27 +94,82 @@ validate_runtime_config(APP_ENV, DEMO_PASSWORD, APP_SECRET,
                         storage_access_key=os.getenv("OBJECT_STORAGE_ACCESS_KEY", ""),
                         storage_secret_key=os.getenv("OBJECT_STORAGE_SECRET_KEY", ""))
 SESSION_TTL_SECONDS = 8 * 60 * 60
+tenant_context: ContextVar[str] = ContextVar("tenant_id", default="demo")
 RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "120"))
 _request_times: dict[str, list[float]] = {}
 
 
-def issue_session() -> str:
-    issued_at = str(int(time.time()))
-    signature = hmac.new(APP_SECRET.encode(), issued_at.encode(), hashlib.sha256).hexdigest()
-    return f"{issued_at}.{signature}"
+def load_users() -> dict[str, dict[str, str]]:
+    configured = os.getenv("APP_USERS_JSON", "").strip()
+    if configured:
+        try:
+            accounts = json.loads(configured)
+        except json.JSONDecodeError as error:
+            raise RuntimeError("APP_USERS_JSON must be valid JSON") from error
+    else:
+        accounts = [
+            {"username": "workspace", "password": DEMO_PASSWORD, "role": "reviewer", "organization_id": "demo"},
+            {"username": "demo-submitter", "password": "demo-submit-change-me", "role": "submitter", "organization_id": "demo"},
+            {"username": "demo-reviewer", "password": "demo-review-change-me", "role": "reviewer", "organization_id": "demo"},
+            {"username": "demo-admin", "password": "demo-admin-change-me", "role": "admin", "organization_id": "demo"},
+        ]
+    if not isinstance(accounts, list):
+        raise RuntimeError("APP_USERS_JSON must be a JSON array")
+    users = {}
+    for account in accounts:
+        if (not isinstance(account, dict) or not isinstance(account.get("username"), str)
+                or not account["username"].strip() or not isinstance(account.get("password"), str)
+                or not account["password"] or account.get("role") not in {"submitter", "reviewer", "admin"}
+                or not isinstance(account.get("organization_id"), str) or not account["organization_id"].strip()):
+            raise RuntimeError("Each APP_USERS_JSON account needs username, password, role, and organization_id")
+        username = account["username"].strip()
+        if username in users:
+            raise RuntimeError("APP_USERS_JSON usernames must be unique")
+        users[username] = {"username": username, "password": account["password"],
+                           "role": account["role"], "organization_id": account["organization_id"].strip()}
+    if not users:
+        raise RuntimeError("Configure at least one APP_USERS_JSON account")
+    return users
+
+
+APP_USERS = load_users()
+if APP_ENV in {"prod", "production"} and not os.getenv("APP_USERS_JSON", "").strip():
+    raise RuntimeError("Production requires individually configured APP_USERS_JSON accounts")
+if APP_ENV in {"prod", "production"} and any(
+        len(user["password"]) < 16 or user["password"].endswith("-change-me")
+        for user in APP_USERS.values()):
+    raise RuntimeError("Production APP_USERS_JSON passwords must be at least 16 characters and replace demo values")
+if APP_ENV in {"prod", "production"} and len({user["password"] for user in APP_USERS.values()}) != len(APP_USERS):
+    raise RuntimeError("Production APP_USERS_JSON accounts must use distinct passwords")
+
+
+def issue_session(username: str = "workspace", role: str = "reviewer",
+                  organization_id: str = "demo", user_id: str | None = None) -> str:
+    payload = {"sub": user_id or username, "username": username, "role": role,
+               "organization_id": organization_id, "iat": int(time.time())}
+    encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+    signature = hmac.new(APP_SECRET.encode(), encoded.encode(), hashlib.sha256).hexdigest()
+    return f"{encoded}.{signature}"
+
+
+def session_actor(token: str) -> dict[str, str] | None:
+    try:
+        encoded, signature = token.split(".", 1)
+        expected = hmac.new(APP_SECRET.encode(), encoded.encode(), hashlib.sha256).hexdigest()
+        if not secrets.compare_digest(signature, expected):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        age = int(time.time()) - int(payload["iat"])
+        if age < 0 or age > SESSION_TTL_SECONDS or payload.get("role") not in {"submitter", "reviewer", "admin"}:
+            return None
+        return {"user_id": str(payload["sub"]), "username": str(payload["username"]),
+                "role": str(payload["role"]), "organization_id": str(payload["organization_id"])}
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
 
 
 def valid_session(token: str) -> bool:
-    try:
-        issued_at, signature = token.split(".", 1)
-        issued = int(issued_at)
-    except (ValueError, TypeError):
-        return False
-    age = int(time.time()) - issued
-    if age < 0 or age > SESSION_TTL_SECONDS:
-        return False
-    expected = hmac.new(APP_SECRET.encode(), issued_at.encode(), hashlib.sha256).hexdigest()
-    return secrets.compare_digest(signature, expected)
+    return session_actor(token) is not None
 
 
 @app.middleware("http")
@@ -119,6 +177,7 @@ async def security_middleware(request, call_next):
     correlation_id = str(uuid.uuid4())
     request.state.correlation_id = correlation_id
     context_token = correlation_id_var.set(correlation_id)
+    tenant_token = None
     started_at = time.perf_counter()
     response = None
     client = request.client.host if request.client else "unknown"
@@ -127,7 +186,6 @@ async def security_middleware(request, call_next):
         recent = [stamp for stamp in _request_times.get(client, []) if now - stamp < 60]
         if request.url.path.startswith("/api/"):
             if len(recent) >= RATE_LIMIT_REQUESTS:
-                from starlette.responses import JSONResponse
                 response = JSONResponse({"detail": "Request limit exceeded; retry in a minute."}, status_code=429)
             else:
                 recent.append(now)
@@ -137,11 +195,49 @@ async def security_middleware(request, call_next):
             if request.url.path.startswith("/api/v1/") and not is_public:
                 authorization = request.headers.get("authorization", "")
                 token = authorization[7:] if authorization.lower().startswith("bearer ") else ""
-                if not valid_session(token):
-                    from starlette.responses import JSONResponse
+                actor = session_actor(token)
+                if actor is None:
                     response = JSONResponse({"detail": "Sign in to access this workspace."}, status_code=401)
                 else:
-                    response = await call_next(request)
+                    request.state.actor = actor
+                    tenant_token = tenant_context.set(actor["organization_id"])
+                    path = request.url.path
+                    role = actor["role"]
+                    reviewer_only = (path == "/api/v1/reviews/queue"
+                                     or path.endswith("/review")
+                                     or path.endswith("/verification") or "/feedback" in path
+                                     or "/attribution" in path or "/replay" in path)
+                    admin_only = (path.startswith("/api/v1/ledger/")
+                                  or (path == "/api/v1/sources" and request.method == "POST"))
+                    submitter_read = (request.method == "GET" and (
+                        path.startswith("/api/v1/cases/") or path.startswith("/api/v1/decisions/")
+                        or path.startswith("/api/v1/sources") or path == "/api/v1/dashboard/metrics"
+                        or path == "/api/v1/auth/me"))
+                    submitter_write = (request.method == "POST" and (
+                        path == "/api/v1/cases"
+                        or re.fullmatch(r"/api/v1/cases/[^/]+/(documents|structured-evidence|analyze)", path)))
+                    submitter_denied = role == "submitter" and not (submitter_read or submitter_write)
+                    if (submitter_denied or (reviewer_only and role not in {"reviewer", "admin"})
+                            or (admin_only and role != "admin")):
+                        response = JSONResponse({"detail": "Your role cannot perform this action."}, status_code=403)
+                    else:
+                        case_match = re.match(r"^/api/v1/cases/([^/]+)", path)
+                        decision_match = re.match(r"^/api/v1/decisions/([^/]+)", path)
+                        case_id = case_match.group(1) if case_match else None
+                        if decision_match:
+                            with SessionLocal() as db:
+                                decision_row = db.get(DecisionRow, decision_match.group(1))
+                                case_id = decision_row.case_id if decision_row else None
+                        if case_id:
+                            with SessionLocal() as db:
+                                case_row = db.get(CaseRow, case_id)
+                                allowed = (case_row is None or (
+                                    case_row.organization_id == actor["organization_id"]
+                                    and (role != "submitter" or case_row.created_by == actor["user_id"])))
+                            if not allowed:
+                                response = JSONResponse({"detail": "Case not found."}, status_code=404)
+                    if response is None:
+                        response = await call_next(request)
             else:
                 response = await call_next(request)
         response.headers["X-Correlation-ID"] = correlation_id
@@ -162,6 +258,8 @@ async def security_middleware(request, call_next):
         raise
     finally:
         correlation_id_var.reset(context_token)
+        if tenant_token is not None:
+            tenant_context.reset(tenant_token)
 GENESIS = GENESIS_HASH
 POLICY_PATH = Path(__file__).resolve().parents[1] / "policies" / "demo-expense.json"
 POLICY_DIR = POLICY_PATH.parent
@@ -200,13 +298,13 @@ class ReviewUpdate(BaseModel):
 @app.get("/api/v1/sources")
 def list_sources():
     with SessionLocal() as db:
-        return repositories.list_sources(db)
+        return repositories.list_sources(db, tenant_context.get())
 
 
 @app.get("/api/v1/sources/{source_id}/reliability")
 def source_reliability(source_id: str):
     with SessionLocal() as db:
-        result = repositories.source_reliability_detail(db, source_id)
+        result = repositories.source_reliability_detail(db, source_id, tenant_context.get())
     if result is None:
         raise HTTPException(404, "Registered source not found")
     return result
@@ -222,9 +320,11 @@ def register_source(body: SourceCreate):
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                        {"key": f"register-source:{reference}"})
+        organization_id = tenant_context.get()
         if db.scalar(select(EvidenceSource).where(EvidenceSource.reference == reference)):
-            raise HTTPException(409, "Source reference already registered; select the existing source")
-        source = EvidenceSource(id=str(uuid.uuid4()), reference=reference, display_name=name)
+            raise HTTPException(409, "Source reference is already registered; choose another reference")
+        source = EvidenceSource(id=str(uuid.uuid4()), organization_id=organization_id,
+                                reference=reference, display_name=name)
         db.add(source)
         db.flush()
         ledger_add("SOURCE_REGISTERED", source.id, {"source_id": source.id, "reference": reference}, db)
@@ -266,6 +366,7 @@ def normalize_structured_facts(body: StructuredEvidence) -> tuple[dict[str, str]
 
 
 class DemoLogin(BaseModel):
+    username: str = Field(default="workspace", min_length=1, max_length=120)
     password: str = Field(min_length=1, max_length=256)
 
 def ledger_add(kind: str, entity_id: str, payload: dict[str, Any], db: Session) -> str:
@@ -277,7 +378,8 @@ def ledger_add(kind: str, entity_id: str, payload: dict[str, Any], db: Session) 
     sequence_no = len(events) + 1
     ledger_record, digest = build_ledger_record(prev, sequence_no, kind, entity_id, payload)
     event = {"sequence_no": sequence_no, "event_type": kind, "entity_id": entity_id,
-             "payload": ledger_record, "previous_hash": prev, "event_hash": digest}
+             "payload": ledger_record, "previous_hash": prev, "event_hash": digest,
+             "organization_id": tenant_context.get()}
     repositories.append_ledger(db, event)
     return digest
 
@@ -302,13 +404,23 @@ def health():
 
 @app.post("/api/v1/auth/session")
 def create_demo_session(body: DemoLogin):
-    if not secrets.compare_digest(body.password, DEMO_PASSWORD):
-        raise HTTPException(401, "Invalid workspace password")
-    return {"access_token": issue_session(), "token_type": "bearer", "expires_in": SESSION_TTL_SECONDS}
+    account = APP_USERS.get(body.username)
+    if account is None or not secrets.compare_digest(body.password, account["password"]):
+        raise HTTPException(401, "Invalid username or password")
+    token = issue_session(account["username"], account["role"], account["organization_id"])
+    return {"access_token": token, "token_type": "bearer", "expires_in": SESSION_TTL_SECONDS,
+            "user": {"username": account["username"], "role": account["role"],
+                     "organization_id": account["organization_id"]}}
+
+
+@app.get("/api/v1/auth/me")
+def current_user(request: Request):
+    return request.state.actor
 
 @app.post("/api/v1/cases")
-def create_case(data: CaseCreate):
-    cid = str(uuid.uuid4()); case = {"id": cid, "title": data.title, "claim_type": data.claim_type, "created_at": datetime.now(timezone.utc).isoformat(), "documents": [], "claims": []}
+def create_case(data: CaseCreate, request: Request):
+    actor = request.state.actor
+    cid = str(uuid.uuid4()); case = {"id": cid, "title": data.title, "claim_type": data.claim_type, "created_at": datetime.now(timezone.utc).isoformat(), "documents": [], "claims": [], "organization_id": actor["organization_id"], "created_by": actor["user_id"]}
     with SessionLocal() as db:
         repositories.save_case(db, case); ledger_add("CASE_CREATED", cid, {"case_id": cid, "claim_type": data.claim_type}, db)
     return case
@@ -318,7 +430,9 @@ async def upload_document(case_id: str, file: UploadFile = File(...), source_id:
     with SessionLocal() as db: case = repositories.load_case(db, case_id)
     if case is None: raise HTTPException(404, "Case not found")
     with SessionLocal() as db:
-        if source_id and db.get(EvidenceSource, source_id) is None:
+        if source_id and db.scalar(select(EvidenceSource).where(
+                EvidenceSource.id == source_id,
+                EvidenceSource.organization_id == tenant_context.get())) is None:
             raise HTTPException(422, "Select a registered source")
     allowed = {"application/pdf", "image/png", "image/jpeg", "text/plain", "text/csv", "application/json"}
     if file.content_type not in allowed: raise HTTPException(415, "Unsupported file type")
@@ -341,7 +455,7 @@ async def upload_document(case_id: str, file: UploadFile = File(...), source_id:
     storage.put(doc["storage_key"], data, file.content_type)
     try:
         with SessionLocal() as db:
-            repositories.bind_evidence_source(db, did, source_id)
+            repositories.bind_evidence_source(db, did, source_id, tenant_context.get())
             repositories.save_document(db, case_id, doc); repositories.save_chunks(db, did, chunks, embeddings); repositories.save_claims(db, case_id, claims)
             repositories.sync_evidence_relations(db, case_id)
             ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name, "source_id": source_id}, db)
@@ -357,7 +471,9 @@ async def upload_document(case_id: str, file: UploadFile = File(...), source_id:
 @app.post("/api/v1/cases/{case_id}/structured-evidence")
 def add_structured(case_id: str, body: StructuredEvidence):
     with SessionLocal() as db:
-        if body.source_id and db.get(EvidenceSource, body.source_id) is None:
+        if body.source_id and db.scalar(select(EvidenceSource).where(
+                EvidenceSource.id == body.source_id,
+                EvidenceSource.organization_id == tenant_context.get())) is None:
             raise HTTPException(422, "Select a registered source")
     try:
         facts, currencies = normalize_structured_facts(body)
@@ -368,12 +484,13 @@ def add_structured(case_id: str, body: StructuredEvidence):
     eid = str(uuid.uuid4())
     for key, value in facts.items(): case["claims"].append({"evidence_id": eid, "field_name": key, "value": value, "currency": currencies[key], "document_id": None, "text_span": body.source_name, "extraction_confidence": 1.0, "entity_key": "structured"})
     with SessionLocal() as db:
-        repositories.bind_evidence_source(db, eid, body.source_id)
+        repositories.bind_evidence_source(db, eid, body.source_id, tenant_context.get())
         repositories.save_claims(db, case_id, [x for x in case["claims"] if x["evidence_id"] == eid]); repositories.sync_evidence_relations(db, case_id); ledger_add("STRUCTURED_EVIDENCE_ADDED", eid, {"case_id": case_id, "source": body.source_name, "facts": facts, "currencies": currencies}, db)
     return {"evidence_id": eid}
 
 @app.post("/api/v1/cases/{case_id}/analyze")
-def analyze(case_id: str):
+def analyze(case_id: str, request: Request):
+    owner_user_id = request.state.actor["user_id"] if request.state.actor["role"] == "submitter" else None
     with SessionLocal() as db:
         source_case = repositories.load_case(db, case_id)
     if source_case is None:
@@ -389,7 +506,7 @@ def analyze(case_id: str):
             repositories.save_audit(db, report["decision_id"], report["audit"])
         return report
     try:
-        state = run_decision(case_id, bundle)
+        state = run_decision(case_id, bundle, owner_user_id)
     except LookupError as error:
         raise HTTPException(404, str(error)) from error
     case = state["case"]
@@ -501,7 +618,8 @@ def review_queue():
             select(DecisionRow, CaseRow)
             .join(latest_decisions, DecisionRow.id == latest_decisions.c.decision_id)
             .join(CaseRow, CaseRow.id == DecisionRow.case_id)
-            .where(latest_decisions.c.position == 1)
+            .where(latest_decisions.c.position == 1,
+                   CaseRow.organization_id == tenant_context.get())
         ).all()
 
     items = []
@@ -583,14 +701,16 @@ def update_claim_verification(case_id: str, claim_id: str, body: ClaimVerificati
     return updated
 
 @app.get("/api/v1/cases/{case_id}/retrieve")
-def retrieve(case_id: str, q: str, limit: int = 8):
+def retrieve(case_id: str, q: str, request: Request, limit: int = 8):
     if not 1 <= len(q) <= 500 or not 1 <= limit <= 25: raise HTTPException(422, "Invalid query or limit")
     with SessionLocal() as db:
         if not repositories.case_exists(db, case_id): raise HTTPException(404, "Case not found")
         lexical = repositories.lexical_retrieve(db, case_id, q, limit)
         vector = embed_texts([q])
         semantic = repositories.semantic_retrieve(db, case_id, vector[0], limit) if vector else []
-        related_ids = repositories.related_case_ids(db, case_id)
+        actor = request.state.actor
+        owner_user_id = actor["user_id"] if actor["role"] == "submitter" else None
+        related_ids = repositories.related_case_ids(db, case_id, owner_user_id)
         related = []
         for related_id in related_ids[:10]:
             prior_lexical = repositories.lexical_retrieve(db, related_id, q, 2)
@@ -980,15 +1100,23 @@ def get_ledger_events(limit: int = 50, offset: int = 0):
     if limit < 1 or limit > 100 or offset < 0:
         raise HTTPException(422, "Limit must be between 1 and 100 and offset cannot be negative")
     with SessionLocal() as db:
-        events = repositories.read_ledger_page(db, limit, offset)
-        total = repositories.ledger_tip(db)
+        organization_id = tenant_context.get()
+        events = repositories.read_ledger_page(db, limit, offset, organization_id)
+        total = repositories.ledger_tip(db, organization_id)
     return {"events": events, "total": total, "integrity": verify_ledger()}
 
 @app.get("/api/v1/dashboard/metrics")
-def metrics():
+def metrics(request: Request):
     with SessionLocal() as db:
-        reports = db.scalars(select(DecisionRow).order_by(DecisionRow.created_at.desc())).all()
-        outcomes = db.scalars(select(OutcomeRow)).all()
+        organization_id = tenant_context.get()
+        conditions = [CaseRow.organization_id == organization_id]
+        if request.state.actor["role"] == "submitter":
+            conditions.append(CaseRow.created_by == request.state.actor["user_id"])
+        reports = db.scalars(select(DecisionRow).join(CaseRow, CaseRow.id == DecisionRow.case_id)
+                             .where(*conditions)
+                             .order_by(DecisionRow.created_at.desc())).all()
+        decision_ids = [row.id for row in reports]
+        outcomes = db.scalars(select(OutcomeRow).where(OutcomeRow.decision_id.in_(decision_ids))).all() if decision_ids else []
         recent = reports[:10]
         case_ids = {row.case_id for row in recent}
         cases = db.scalars(select(CaseRow).where(CaseRow.id.in_(case_ids))).all() if case_ids else []

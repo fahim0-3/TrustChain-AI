@@ -8,6 +8,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://trustchain:trustchain@postgres:5432/trustchain}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       APP_DEMO_PASSWORD: ${APP_DEMO_PASSWORD:-local-demo-change-me}
+      APP_USERS_JSON: ${APP_USERS_JSON:-}
       APP_SECRET: ${APP_SECRET:-local-only-change-this-secret-before-deployment}
       RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-120}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-10}

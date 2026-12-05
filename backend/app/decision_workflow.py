@@ -37,7 +37,7 @@ class DecisionState(TypedDict, total=False):
     reliability: dict[str, float]
 
 
-def create_workflow(bundle: PolicyBundle):
+def create_workflow(bundle: PolicyBundle, owner_user_id: str | None = None):
     def load_evidence(state: DecisionState) -> dict:
         with SessionLocal() as db:
             case = repositories.load_case(db, state["case_id"])
@@ -47,7 +47,7 @@ def create_workflow(bundle: PolicyBundle):
 
     def validate(state: DecisionState) -> dict:
         with SessionLocal() as db:
-            prior_invoices = repositories.prior_invoice_keys(db, state["case_id"])
+            prior_invoices = repositories.prior_invoice_keys(db, state["case_id"], owner_user_id)
             contradictions = detect(state["case"]["claims"], prior_invoices)
             repositories.replace_contradictions(db, state["case_id"], contradictions)
             checks = evaluate(bundle, state["case"]["claims"])
@@ -149,9 +149,9 @@ def create_workflow(bundle: PolicyBundle):
     return graph.compile()
 
 
-def run_decision(case_id: str, bundle: PolicyBundle) -> DecisionState:
+def run_decision(case_id: str, bundle: PolicyBundle, owner_user_id: str | None = None) -> DecisionState:
     started_at = time.perf_counter()
-    state = create_workflow(bundle).invoke({"case_id": case_id, "stages": [], "errors": [], "stage_timings": []}, config={"recursion_limit": 12})
+    state = create_workflow(bundle, owner_user_id).invoke({"case_id": case_id, "stages": [], "errors": [], "stage_timings": []}, config={"recursion_limit": 12})
     log_event(20, "decision.workflow.completed", case_id=case_id,
               decision=state.get("final_decision"),
               duration_ms=round((time.perf_counter() - started_at) * 1000, 2),

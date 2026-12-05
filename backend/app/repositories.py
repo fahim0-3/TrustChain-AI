@@ -15,28 +15,33 @@ def evidence_source_keys(db: Session, evidence_ids) -> dict[str, str]:
     return {evidence_id: bindings.get(evidence_id, evidence_id) for evidence_id in ids}
 
 
-def bind_evidence_source(db: Session, evidence_id: str, source_id: str | None) -> None:
+def bind_evidence_source(db: Session, evidence_id: str, source_id: str | None,
+                         organization_id: str = "demo") -> None:
     if source_id:
-        if db.get(EvidenceSource, source_id) is None:
+        if db.scalar(select(EvidenceSource).where(EvidenceSource.id == source_id,
+                                                   EvidenceSource.organization_id == organization_id)) is None:
             raise LookupError("Registered source not found")
         db.add(EvidenceSourceBinding(evidence_id=evidence_id, source_id=source_id))
         db.flush()
 
 
-def list_sources(db: Session) -> list[dict]:
-    rows = db.scalars(select(EvidenceSource).order_by(EvidenceSource.display_name)).all()
+def list_sources(db: Session, organization_id: str = "demo") -> list[dict]:
+    rows = db.scalars(select(EvidenceSource).where(EvidenceSource.organization_id == organization_id)
+                      .order_by(EvidenceSource.display_name)).all()
     return [{"id": row.id, "reference": row.reference, "display_name": row.display_name}
             for row in rows]
 
 
-def source_reliability_detail(db: Session, source_id: str) -> dict | None:
-    source = db.get(EvidenceSource, source_id)
+def source_reliability_detail(db: Session, source_id: str, organization_id: str = "demo") -> dict | None:
+    source = db.scalar(select(EvidenceSource).where(EvidenceSource.id == source_id,
+                                                     EvidenceSource.organization_id == organization_id))
     if source is None:
         return None
     row = db.scalar(select(SourceReliability).where(SourceReliability.source_key == f"source:{source_id}"))
     alpha, beta = (row.alpha, row.beta) if row else (9.0, 1.0)
     updates = []
     ledger_rows = db.scalars(select(LedgerEvent).where(
+        LedgerEvent.organization_id == organization_id,
         LedgerEvent.event_type.in_(["OUTCOME_VERIFIED", "ERROR_ATTRIBUTED"])
     ).order_by(LedgerEvent.sequence_no.desc()).limit(200)).all()
     for event in ledger_rows:
@@ -182,8 +187,13 @@ def save_policy_checks(db: Session, case_id: str, bundle, checks: list[dict]) ->
         db.add(PolicyEvaluation(id=str(uuid.uuid4()), case_id=case_id, policy_id=policy.id, status=check["status"], inputs_json={"rule": check["policy"], "values": check["inputs"], "action": check["action"]}, required_evidence_json=check["missing_evidence"] + check["invalid_evidence"], evidence_ids_json=check["evidence_ids"], explanation=check["explanation"]))
     db.flush()
 
-def prior_invoice_keys(db: Session, case_id: str) -> list[dict]:
-    rows = db.scalars(select(Claim).where(Claim.case_id != case_id, Claim.field_name.in_(["invoice_id", "vendor", "amount", "date"]))).all()
+def prior_invoice_keys(db: Session, case_id: str, owner_user_id: str | None = None) -> list[dict]:
+    organization_id = db.scalar(select(Case.organization_id).where(Case.id == case_id))
+    conditions = [Claim.case_id != case_id, Case.organization_id == organization_id,
+                  Claim.field_name.in_(["invoice_id", "vendor", "amount", "date"])]
+    if owner_user_id is not None:
+        conditions.append(Case.created_by == owner_user_id)
+    rows = db.scalars(select(Claim).join(Case, Case.id == Claim.case_id).where(*conditions)).all()
     grouped: dict[str, dict] = {}
     for row in rows:
         grouped.setdefault(row.case_id, {"case_id": row.case_id})[row.field_name] = row.normalized_value_json.get("value")
@@ -227,11 +237,15 @@ def sync_evidence_relations(db: Session, case_id: str):
 def load_relations(db: Session, case_id: str) -> list[dict]:
     return [{"source": r.source_id, "target": r.target_id, "type": r.relation_type, "evidence_id": r.evidence_id, "confidence": r.confidence} for r in db.scalars(select(EvidenceRelation).where(EvidenceRelation.case_id == case_id)).all()]
 
-def related_case_ids(db: Session, case_id: str) -> list[str]:
+def related_case_ids(db: Session, case_id: str, owner_user_id: str | None = None) -> list[str]:
+    organization_id = db.scalar(select(Case.organization_id).where(Case.id == case_id))
     keys = {(entity.entity_type, entity.canonical_name) for entity in db.scalars(select(Entity).where(Entity.case_id == case_id)).all()}
     if not keys:
         return []
-    rows = db.scalars(select(Entity).where(Entity.case_id != case_id)).all()
+    conditions = [Entity.case_id != case_id, Case.organization_id == organization_id]
+    if owner_user_id is not None:
+        conditions.append(Case.created_by == owner_user_id)
+    rows = db.scalars(select(Entity).join(Case, Case.id == Entity.case_id).where(*conditions)).all()
     return sorted({entity.case_id for entity in rows if (entity.entity_type, entity.canonical_name) in keys})
 
 def save_chunks(db: Session, document_id: str, chunks: list[dict], embeddings: list[list[float]] | None = None):
@@ -261,7 +275,8 @@ def semantic_retrieve(db: Session, case_id: str, embedding: list[float], limit: 
     return [{"id": row.id, "document_id": row.document_id, "page_number": row.page_number, "char_start": row.char_start, "char_end": row.char_end, "text": row.text, "score": 1 - float(distance_value)} for row, distance_value in rows]
 
 def save_case(db: Session, data: dict) -> Case:
-    row = Case(id=data["id"], title=data["title"], claim_type=data["claim_type"])
+    row = Case(id=data["id"], title=data["title"], claim_type=data["claim_type"],
+               organization_id=data.get("organization_id", "demo"), created_by=data.get("created_by"))
     db.add(row); db.flush(); return row
 
 def case_exists(db: Session, case_id: str) -> bool:
@@ -330,16 +345,22 @@ def save_decision(db: Session, report: dict):
     db.add(Decision(id=report["decision_id"], case_id=report["case_id"], decision=report["decision"], report_json=report, trust_score=report["trust_score"])); db.flush()
 
 def append_ledger(db: Session, event: dict):
-    db.add(LedgerEvent(sequence_no=event["sequence_no"], event_type=event["event_type"], entity_id=event["entity_id"], payload_canonical_json=json.dumps(event["payload"],sort_keys=True,separators=(",",":"),ensure_ascii=False), previous_hash=event["previous_hash"], event_hash=event["event_hash"])); db.flush()
+    db.add(LedgerEvent(sequence_no=event["sequence_no"], event_type=event["event_type"], organization_id=event.get("organization_id", "demo"), entity_id=event["entity_id"], payload_canonical_json=json.dumps(event["payload"],sort_keys=True,separators=(",",":"),ensure_ascii=False), previous_hash=event["previous_hash"], event_hash=event["event_hash"])); db.flush()
 
 def read_ledger(db: Session) -> list[dict]:
     rows = db.scalars(select(LedgerEvent).order_by(LedgerEvent.sequence_no)).all()
     return [{"sequence_no":r.sequence_no,"event_type":r.event_type,"entity_id":r.entity_id,"payload":json.loads(r.payload_canonical_json),"previous_hash":r.previous_hash,"event_hash":r.event_hash,"created_at":r.created_at.isoformat()} for r in rows]
 
-def read_ledger_page(db: Session, limit: int = 50, offset: int = 0) -> list[dict]:
-    rows = db.scalars(select(LedgerEvent).order_by(LedgerEvent.sequence_no.desc()).limit(limit).offset(offset)).all()
+def read_ledger_page(db: Session, limit: int = 50, offset: int = 0, organization_id: str | None = None) -> list[dict]:
+    query = select(LedgerEvent).order_by(LedgerEvent.sequence_no.desc())
+    if organization_id is not None:
+        query = query.where(LedgerEvent.organization_id == organization_id)
+    rows = db.scalars(query.limit(limit).offset(offset)).all()
     return [{"sequence_no":r.sequence_no,"event_type":r.event_type,"entity_id":r.entity_id,
              "previous_hash":r.previous_hash,"event_hash":r.event_hash,"created_at":r.created_at.isoformat()} for r in rows]
 
-def ledger_tip(db: Session):
-    return db.scalar(select(func.max(LedgerEvent.sequence_no))) or 0
+def ledger_tip(db: Session, organization_id: str | None = None):
+    query = select(func.count(LedgerEvent.sequence_no))
+    if organization_id is not None:
+        query = query.where(LedgerEvent.organization_id == organization_id)
+    return db.scalar(query) or 0

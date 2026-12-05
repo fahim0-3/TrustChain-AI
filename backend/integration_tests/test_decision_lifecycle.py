@@ -31,7 +31,7 @@ class DecisionLifecycleTests(unittest.TestCase):
         for item in self.patches:
             item.start()
         self.client = TestClient(app, raise_server_exceptions=False)
-        self.headers = {"Authorization": f"Bearer {issue_session()}"}
+        self.headers = {"Authorization": f"Bearer {issue_session(role='admin')}"}
 
     def tearDown(self):
         for item in reversed(self.patches):
