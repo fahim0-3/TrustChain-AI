@@ -60,6 +60,11 @@ class ClaimCorrectionRequest(BaseModel):
     value: str = Field(min_length=1, max_length=512)
     note: str = Field(min_length=1, max_length=1000)
 
+class MissingClaimRequest(ClaimCorrectionRequest):
+    field_name: Literal["vendor", "invoice_id", "date", "amount", "manager_approval", "payment_status", "payment_amount", "category"]
+    document_id: str
+    page: int = Field(ge=1, le=50)
+
 
 class AttributionRequest(BaseModel):
     category: Literal["EXTRACTION", "RETRIEVAL", "SOURCE", "CONTRADICTION", "POLICY", "DECISION", "CALIBRATION"]

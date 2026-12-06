@@ -57,7 +57,39 @@ The workspace compares the heuristic score with reviewer-verified outcomes. Brie
 
 The evaluator gates accuracy, contradiction recall, extraction F1, and false-approval rate. Defaults require 100% accuracy/recall/F1 and zero false approvals on these deterministic fixtures. Override them with `--min-accuracy`, `--min-contradiction-recall`, `--min-extraction-f1`, and `--max-false-approval-rate` when scoring another compatible dataset. Optional answer-grounding, retrieval, and provider measurements are descriptive and do not affect the deterministic pass gate.
 
-## Independent document evaluation still needed
+## Multilingual scanned-PDF evaluation
+
+### Labeled multilingual PDF set (6 December 2026)
+
+The 36 local synthetic PDFs in `C:\Users\hp\Downloads\data\test` guided OCR and parser changes. The check covered seller, invoice number, issue date, and total plus currency (48 facts per language; 144 total). The table compares the original route with the revised route. Each fact is counted once per PDF by normalized field, value, and currency.
+
+| Language | Original F1 / exact | Revised F1 / exact | Revised TP / FP / FN |
+|---|---:|---:|---:|
+| English | 0.9565 / 10 of 12 | 0.9565 / 10 of 12 | 44 / 0 / 4 |
+| French | 0.8989 / 5 of 12 | 1.0000 / 12 of 12 | 48 / 0 / 0 |
+| Arabic | 0.2667 / 0 of 12 | 0.8736 / 5 of 12 | 38 / 1 / 10 |
+
+Across these 36 development PDFs the revised scorer found 130 true positives, 1 false positive, and 14 false negatives (micro F1 0.9455; 27/36 exact files). We compared Tesseract page modes before changing production: sparse-text mode 11 recovered Arabic layout better than modes 6 and default, and uniform-block mode 6 recovered French supplier headers better than default and mode 11. The parser now handles Arabic labels separated from values, French numeric dates, and an observed `Total TIC` OCR error. It leaves an unreadable Arabic total unresolved instead of substituting nearby VAT. These are tuned development results and do not establish general accuracy.
+
+### Synthetic development split (now used for tuning)
+
+The first post-change run covered 18 PDFs in `C:\Users\hp\Downloads\data\dev` (six per language). At that time it had not guided changes. The Arabic result was 0.4444 F1 and 0/6 exact; French was 0.8936 F1 and 3/6 exact. We then used its OCR output to diagnose and fix French header recognition, so this split is now development data and those initial figures are historical only, not held-out performance.
+
+| Language | Exact files | Precision | Recall | F1 | TP / FP / FN |
+|---|---:|---:|---:|---:|---:|
+| English | 2/6 | 0.9091 | 0.8333 | 0.8696 | 20 / 2 / 4 |
+| French (initial run) | 3/6 | 0.9130 | 0.8750 | 0.8936 | 21 / 2 / 3 |
+| Arabic | 0/6 | 0.6667 | 0.3333 | 0.4444 | 8 / 4 / 16 |
+
+The initial 18-file run yielded 49 true positives, 8 false positives, and 23 false negatives (micro F1 0.7597; 5/18 exact). A French header fix was subsequently added after inspecting this split; its score must be rerun as development and cannot be called held out. Arabic OCR still loses or corrupts invoice numbers, dates, totals, and supplier names; **unverified Arabic invoice numbers, dates, and amounts are now gated to MANUAL_REVIEW**. The OCR status `complete` means OCR returned page text, not that required facts are correct. These PDFs and labels are local only.
+
+We tested alternate Arabic preprocessing on the 12 development PDFs: autocontrast scored 0.8049 F1, 2x enlargement 0.4000, and median denoising 0.5507, all below the selected production OCR route's 0.8736 development F1. These alternatives were not adopted. This comparison is exploratory tuning evidence, not a held-out result.
+
+To repeat either synthetic check after rebuilding the backend, mount its local folder at `/samples` and run `python -m evaluations.ocr_candidates /samples --by-language --modes production` in the container. A repeated run on `dev` checks reproducibility but is no longer a new untouched evaluation.
+
+For a JSONL manifest (`file` plus `expected_claims`), pass `--manifest` instead of a directory. For example, mount the labeled PDF folder at `/samples` and run `python -m evaluations.ocr_candidates --manifest /samples/manifest-ar.jsonl --modes production ara+eng:11 --details`. Candidate-only preprocessing can be compared in a separate run with `--preprocess contrast`; it does not change the `production` route.
+
+We also compared the optional RapidOCR PP-OCRv5 Arabic recognizer with the production path on the six Arabic PDFs in the development manifest. Both returned **0.0000 field F1 and 0/6 exact invoices** (production: 0 TP, 5 FP, 24 FN; RapidOCR: 0 TP, 6 FP, 24 FN). This small, already-used development split does not establish general OCR performance, but the candidate showed no improvement here and is not enabled in the API. Its packages are kept out of the production image; install `evaluations/requirements-ocr.txt` only when rerunning this experiment. Arabic Indic digits and separators are normalized only when present in the OCR text; recognition failures still require manual review.
 
 ### Local PDF format check (6 December 2026)
 

@@ -1,0 +1,3 @@
+# Optional alternate Arabic OCR benchmark; not required by the production API.
+rapidocr[rtl]==3.10.0
+onnxruntime==1.32.0

@@ -1,6 +1,8 @@
 """Independent, deterministic proposal audit and transparent decision gate."""
 from __future__ import annotations
 
+import re
+
 from .contradiction_engine import detect
 from .policy_config import PolicyBundle
 from .policy_engine import evaluate
@@ -10,6 +12,16 @@ SCORE_VERSION = "trust-score-v2"
 APPROVE_THRESHOLD = 80.0
 WEIGHTS = {"completeness": 0.30, "consistency": 0.25, "source_reliability": 0.20,
            "verification": 0.15, "audit_agreement": 0.10}
+
+
+def unverified_arabic_invoice_claims(case: dict) -> bool:
+    """Require source review for Arabic OCR fields, including optional issue dates."""
+    return any(
+        claim.get("field_name") in {"invoice_id", "date", "amount"}
+        and claim.get("verification_status") != "verified"
+        and re.search(r"[\u0600-\u06ff]", str(claim.get("text_span") or ""))
+        for claim in case["claims"]
+    )
 
 
 def audit_proposal(case: dict, bundle: PolicyBundle, proposal: dict,
@@ -45,6 +57,7 @@ def audit_proposal(case: dict, bundle: PolicyBundle, proposal: dict,
                          and claim.get("verification_status") != "verified"]
     processing_pending = any(doc["extraction_status"] != "complete" for doc in case["documents"])
     unresolved = bool(missing or contradictions or processing_pending or rejected_claims or unverified_claims
+                      or unverified_arabic_invoice_claims(case)
                       or any(check["action"] == "MANUAL_REVIEW" for check in checks))
     if reject_checks:
         reconstructed = "REJECT"
@@ -67,7 +80,7 @@ def audit_proposal(case: dict, bundle: PolicyBundle, proposal: dict,
         findings.append("Evidence or processing is insufficient for an automatic decision.")
         if rejected_claims:
             findings.append("A reviewer rejected a claim required by the active policy.")
-        elif unverified_claims:
+        elif unverified_claims or unverified_arabic_invoice_claims(case):
             findings.append("Required claims must be verified by a reviewer before approval.")
     else:
         verdict = "AGREE"
@@ -123,6 +136,8 @@ def decision_gate(case: dict, checks: list[dict], contradictions: list[dict],
     if any(claim["field_name"] in required_fields and claim.get("verification_status") != "verified"
            for claim in case["claims"]):
         return "MANUAL_REVIEW", ["A reviewer must verify each required claim against its source before approval."]
+    if unverified_arabic_invoice_claims(case):
+        return "MANUAL_REVIEW", ["Verify Arabic invoice numbers, dates, and totals against the original document before approval."]
     missing = [field for check in checks for field in check["missing_evidence"]]
     if missing or any(check["action"] == "MANUAL_REVIEW" for check in checks):
         return "MANUAL_REVIEW", ["Required evidence or a policy check needs review."]

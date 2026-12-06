@@ -58,6 +58,24 @@ class DecisionAuditTests(unittest.TestCase):
         self.assertEqual(audit["verdict"], "DISAGREE")
         self.assertEqual(decision, "MANUAL_REVIEW")
 
+    def test_unverified_arabic_issue_date_requires_review_even_if_policy_does_not(self):
+        case = case_with(("amount", 100), ("vendor", "Acme"), ("invoice_id", "F38101"),
+                         ("date", "2026-03-04"))
+        for claim in case["claims"]:
+            claim["verification_status"] = "verified"
+        case["claims"][-1]["verification_status"] = "unverified"
+        case["claims"][-1]["text_span"] = "التاريخ 04/03/2026"
+        checks = evaluate(BUNDLE, case["claims"])
+        proposal = {"decision": "MANUAL_REVIEW", "evidence_ids": [c["evidence_id"] for c in case["claims"]]}
+        audit = audit_proposal(case, BUNDLE, proposal, checks, [], [])
+        score = calculate_score(case, BUNDLE, checks, [], audit)
+        self.assertEqual(audit["verdict"], "INSUFFICIENT")
+        self.assertEqual(decision_gate(case, checks, [], audit, score)[0], "MANUAL_REVIEW")
+        case["claims"][-1]["verification_status"] = "verified"
+        audit = audit_proposal(case, BUNDLE, {**proposal, "decision": "APPROVE"}, checks, [], [])
+        score = calculate_score(case, BUNDLE, checks, [], audit)
+        self.assertEqual(decision_gate(case, checks, [], audit, score)[0], "APPROVE")
+
     def test_gate_precedence(self):
         score = {"score": 100, "approve_threshold": 80}
         reject_case = case_with(("category", "prohibited"))

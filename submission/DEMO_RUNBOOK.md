@@ -27,6 +27,8 @@ Use synthetic data throughout. The upload and analysis are real application requ
 
 ## Presenter checks
 
+- To demonstrate recovery from OCR omissions, upload the synthetic `fr-001.pdf` as a new case. Open its original page beside **Source review**, enter the visually confirmed supplier through **Add missing Supplier**, cite the page and source line, save, then **Confirm from source** with a review note. Create a new decision and compare its snapshot with the earlier manual review. Manager approval remains a separate evidence requirement for this high-value reimbursement; do not invent it to force approval.
+
 - The selected clean approval file is `frontend/public/demo/invoice-valid.txt`; other lab cases cover conflicting payment, missing evidence, and instruction-like untrusted document text.
 - The UI creates a unique invoice ID on each sample load to prevent duplicate warnings from previous runs.
 - Only mark claims verified after comparing the displayed value and excerpt. The prerecorded automated smoke test attests to the known fixture values only.

@@ -24,7 +24,8 @@ class DecisionLifecycleTests(unittest.TestCase):
             with factory.begin() as session:
                 yield session
 
-        self.patches = [patch("app.main.SessionLocal", isolated_session),
+        self.patches = [patch("app.main._request_times", {}),
+                        patch("app.main.SessionLocal", isolated_session),
                         patch("app.decision_workflow.SessionLocal", isolated_session),
                         patch("app.main.embed_texts", return_value=None),
                         patch("app.main.get_storage", return_value=MagicMock()),
@@ -203,6 +204,33 @@ class DecisionLifecycleTests(unittest.TestCase):
         timeline = self.request("GET", f"/cases/{case_id}/timeline")
         self.assertEqual(sum(event["kind"] == "ledger" and event["label"] == "Claim Verification Recorded"
                              for event in timeline["events"]), len(reviewed))
+
+    def test_reviewer_adds_missing_source_linked_field_before_new_decision(self):
+        case = self.request("POST", "/cases", json={"title": "Missing supplier review"})
+        content = b"Invoice ID: REVIEW-123\nAmount: INR 1000.00\nSeller (blurred): Delannoy\n"
+        upload = self.request("POST", f"/cases/{case['id']}/documents",
+                              files={"file": ("invoice.txt", content, "text/plain")})
+        document_id = upload["document"]["id"]
+        original = self.request("POST", f"/cases/{case['id']}/analyze")
+        self.assertIn("vendor", original["missing_evidence"])
+        body = {"field_name": "vendor", "value": "Delannoy", "document_id": document_id,
+                "page": 1, "note": "Seller line on page 1"}
+        bad_page = self.client.post(f"/api/v1/cases/{case['id']}/claims", headers=self.headers,
+                                    json={**body, "page": 2})
+        self.assertEqual(bad_page.status_code, 404)
+        added = self.request("POST", f"/cases/{case['id']}/claims", json=body)
+        self.assertEqual(added["verification_status"], "unverified")
+        duplicate = self.client.post(f"/api/v1/cases/{case['id']}/claims", headers=self.headers, json=body)
+        self.assertEqual(duplicate.status_code, 409)
+        evidence = self.request("GET", f"/cases/{case['id']}/evidence")
+        cited = next(claim for claim in evidence["claims"] if claim["claim_id"] == added["claim_id"])
+        self.assertEqual((cited["evidence_id"], cited["page"]), (document_id, 1))
+        self.request("POST", f"/cases/{case['id']}/claims/{added['claim_id']}/verification",
+                     json={"status": "verified", "note": "Confirmed seller line against the original page"})
+        updated = self.request("POST", f"/cases/{case['id']}/analyze")
+        self.assertNotIn("vendor", updated["missing_evidence"])
+        self.assertNotEqual(original["decision_id"], updated["decision_id"])
+        self.assertIn("vendor", original["missing_evidence"])
         self.assertTrue(self.request("GET", "/ledger/verify")["valid"])
 
     def test_review_queue_assignment_resolution_and_reopen_are_persisted(self):

@@ -12,7 +12,7 @@ from . import repositories
 from .contradiction_engine import detect
 from .policy_engine import evaluate
 from .policy_config import PolicyBundle
-from .decision_audit import audit_proposal, calculate_score, decision_gate
+from .decision_audit import audit_proposal, calculate_score, decision_gate, unverified_arabic_invoice_claims
 from .proposal_provider import propose_with_provider
 from .observability import log_event
 
@@ -70,7 +70,8 @@ def create_workflow(bundle: PolicyBundle, owner_user_id: str | None = None):
             recommendation = "REJECT"
             rationale = "A configured policy has a confirmed reject result."
         elif (state["missing_evidence"] or state["contradictions"] or processing_pending
-              or verification_pending or any(check["action"] == "MANUAL_REVIEW" for check in checks)):
+              or verification_pending or unverified_arabic_invoice_claims(state["case"])
+              or any(check["action"] == "MANUAL_REVIEW" for check in checks)):
             recommendation = "MANUAL_REVIEW"
             rationale = "Required evidence, consistency, or processing needs human review."
         else:

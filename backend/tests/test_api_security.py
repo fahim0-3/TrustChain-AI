@@ -13,6 +13,7 @@ class ApiSecurityTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
         db = MagicMock()
+        self.db = db
         db.get.return_value = None
         session_context = MagicMock()
         session_context.__enter__.return_value = db
@@ -34,6 +35,22 @@ class ApiSecurityTests(unittest.TestCase):
         invalid = self.client.post(path, headers={"Authorization": f"Bearer {issue_session()}"},
                                    json={"status": "approved"})
         self.assertEqual(invalid.status_code, 422)
+
+    def test_missing_claim_requires_reviewer_and_cited_document_page(self):
+        path = "/api/v1/cases/case-1/claims"
+        body = {"field_name": "vendor", "value": "Delannoy", "note": "Supplier heading on page 1",
+                "document_id": "doc-1", "page": 1}
+        denied = self.client.post(path, headers={"Authorization": f"Bearer {issue_session(role='submitter')}"}, json=body)
+        self.assertEqual(denied.status_code, 403)
+        self.db.scalar.return_value = None
+        missing_document = self.client.post(path, headers={"Authorization": f"Bearer {issue_session()}"}, json=body)
+        self.assertEqual(missing_document.status_code, 404)
+        self.db.scalar.side_effect = [SimpleNamespace(id="doc-1", page_count=1), None]
+        with patch("app.main.ledger_add"):
+            added = self.client.post(path, headers={"Authorization": f"Bearer {issue_session()}"}, json=body)
+        self.assertEqual(added.status_code, 200)
+        self.assertEqual(added.json()["verification_status"], "unverified")
+        self.assertEqual(self.db.add.call_args.args[0].source_locator_json["evidence_id"], "doc-1")
 
     def test_review_queue_requires_auth_and_rejects_invalid_review_updates(self):
         queue = self.client.get("/api/v1/reviews/queue")

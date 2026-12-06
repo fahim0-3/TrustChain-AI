@@ -141,6 +141,8 @@ function App() {
   const [verificationChanged, setVerificationChanged] = React.useState(false);
   const [verificationNotes, setVerificationNotes] = React.useState<Record<string,string>>({});
   const [correctionValues, setCorrectionValues] = React.useState<Record<string,string>>({});
+  const [missingValue, setMissingValue] = React.useState('');
+  const [missingNote, setMissingNote] = React.useState('');
   const [verifiedDecision, setVerifiedDecision] = React.useState<Report['decision']>('APPROVE');
   const [outcomeMatches, setOutcomeMatches] = React.useState<boolean | null>(null);
   const [attributionCategory, setAttributionCategory] = React.useState('SOURCE');
@@ -614,6 +616,27 @@ function App() {
     finally { setBusy(false); }
   }
 
+  async function addMissingClaim(field: string) {
+    if (!caseId || !previewDocumentId || !missingValue.trim() || !missingNote.trim()) return;
+    setBusy(true);
+    try {
+      const response = await apiFetch(`${API}/cases/${caseId}/claims`, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({field_name:field, value:missingValue.trim(), note:missingNote.trim(),
+          document_id:previewDocumentId, page:previewPage}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || 'Could not add the missing detail');
+      setClaims(current => [...current, data as Claim]);
+      setVerificationChanged(true);
+      setMissingValue('');
+      setMissingNote('');
+      await Promise.all([refreshGraph(caseId), refreshTimeline(caseId)]);
+      setNotice('Detail added as unverified. Confirm it against the original page, then create a new decision.');
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not add the missing detail.'); }
+    finally { setBusy(false); }
+  }
+
   async function reanalyzeReviewedCase() {
     if (!caseId || !verificationChanged) return;
     setBusy(true);
@@ -830,6 +853,7 @@ function App() {
   const visibleReviewQueue = reviewQueue.filter(item => reviewFilter === 'ALL' || item.review_status === reviewFilter);
   const replayField = claims.find(claim => claim.claim_id === replayClaimId)?.field_name;
   const previewDocument = sourceDocuments.find(document => document.id === previewDocumentId);
+  const nextMissingField = report?.missing_evidence.find(field => !claims.some(claim => claim.field_name === field));
   function nextReviewAction(item: ReviewQueueItem) {
     if (item.missing_evidence.length) return `Request or attach: ${item.missing_evidence.join(', ')}.`;
     if (item.unresolved_contradictions) return 'Compare the conflicting source records and document which value is supported.';
@@ -927,10 +951,11 @@ function App() {
             <dl>
               <dt>Evidence documents</dt><dd>{report.documents?.length ?? report.evidence_used.length}</dd>
               <dt>Invoice details found</dt><dd>{report.claim_count ?? 0}</dd>
-              <dt>Documents to check</dt><dd>{pending}</dd>
+              <dt>Pages needing OCR review</dt><dd>{pending}</dd>
               <dt>Required details missing</dt><dd>{readableMissing.join(', ') || 'None detected'}</dd>
               <dt>Evidence conflicts</dt><dd>{report.contradictions.length}</dd>
             </dl>
+            {(report.documents?.length ?? 0) > 0 && !pending && readableMissing.length > 0 && <p className="hint">OCR returned readable text. Some required invoice details were not recognized; check the original page and correct or verify the claims below.</p>}
             <div className="report-actions"><button className="secondary-button" type="button" onClick={() => void downloadReport()}>Download JSON trace</button><button type="button" onClick={() => void downloadPassport()}>Download decision passport</button></div>
           </> : <p className="muted">Create a case to see its evidence based recommendation, policy checks and audit status.</p>}
         </article>
@@ -939,13 +964,19 @@ function App() {
       {currentUser && currentUser.role !== 'submitter' && report && <article className="panel verification-panel"><div className="panelhead"><div><small>SOURCE REVIEW</small><h2>Confirm extracted facts</h2></div><ShieldCheck/></div>
         <p className="hint">Compare each extracted value with its source excerpt. Your review is added to the audit ledger. A changed review leaves the current decision untouched until you create a new one.</p>
         {verificationChanged && <div className="stale-decision" role="status"><strong>The displayed decision uses an earlier evidence review.</strong><span>Record a new decision to apply the current claim statuses. The earlier decision remains in history.</span><button type="button" disabled={busy} onClick={() => void reanalyzeReviewedCase()}>Create new decision from reviewed evidence</button></div>}
-        <div className="source-review-grid"><div>{claims.length ? <div className="claim-review-list">{claims.map(claim => <section className="claim-review" key={claim.claim_id}>
+        <div className="source-review-grid"><div>{nextMissingField && sourceDocuments.length > 0 && <form className="claim-review" onSubmit={event => {event.preventDefault(); void addMissingClaim(nextMissingField);}}>
+          <strong>Add missing {evidenceFieldLabels[nextMissingField] || nextMissingField.replaceAll('_',' ')}</strong>
+          <p className="hint">Check the original file on the right. Select its page and record where the value appears. This new claim needs a separate confirmation.</p>
+          <label>Value<input required maxLength={512} value={missingValue} onChange={event => setMissingValue(event.target.value)} placeholder={nextMissingField === 'date' ? 'YYYY-MM-DD' : nextMissingField === 'amount' || nextMissingField === 'payment_amount' ? 'EUR 123.45' : 'Value shown in source'}/></label>
+          <label>Where it appears on this page<input required maxLength={1000} value={missingNote} onChange={event => setMissingNote(event.target.value)} placeholder="Describe the exact source line or area"/></label>
+          <button type="submit" disabled={busy || !previewDocumentId}>Add detail from selected document and page</button>
+        </form>}{claims.length ? <div className="claim-review-list">{claims.map(claim => <section className="claim-review" key={claim.claim_id}>
           <div className="claim-review-heading"><div><strong>{claim.field_name.replaceAll('_',' ')}</strong><span>{claim.extracted_value !== null && claim.extracted_value !== undefined ? 'Reviewer corrected: ' : ''}{String(claim.value ?? '—')}</span></div><span className={`claim-status ${claim.verification_status}`}>{claim.verification_status}</span></div>
-          {claim.extracted_value !== null && claim.extracted_value !== undefined && <p className="hint">Originally extracted: {String(claim.extracted_value)} · Correction reason: {claim.correction_note || 'See audit ledger'}. Confirm the corrected value against the source before approval.</p>}
+          {claim.correction_note && <p className="hint">{claim.extracted_value !== null && claim.extracted_value !== undefined ? `Originally extracted: ${String(claim.extracted_value)} · ` : 'Reviewer supplied from source · '}Source note: {claim.correction_note}. Confirm the value against the original page before approval.</p>}
           <blockquote>{claim.text_span?.trim() || 'No source excerpt was retained for this extracted fact.'}</blockquote>
           <small>{claim.page ? `Page ${claim.page} · ` : ''}Evidence {claim.evidence_id.slice(0,12)}</small>
           {claim.document_id && <button type="button" className="secondary-button" onClick={() => {setPreviewDocumentId(claim.document_id || '');setPreviewPage(claim.page || 1);}}>View original document</button>}
-          <label>Reviewer note <span>(optional)</span><input maxLength={1000} value={verificationNotes[claim.claim_id] || ''} onChange={event => setVerificationNotes(current => ({...current,[claim.claim_id]:event.target.value}))} placeholder="Explain a mismatch or note the source section"/></label>
+          <label>Reviewer note <span>{claim.correction_note ? '(required to confirm)' : '(optional)'}</span><input maxLength={1000} value={verificationNotes[claim.claim_id] || ''} onChange={event => setVerificationNotes(current => ({...current,[claim.claim_id]:event.target.value}))} placeholder="Explain a mismatch or note the source section"/></label>
           <label>Corrected value<input maxLength={512} value={correctionValues[claim.claim_id] ?? String(claim.value ?? '')} onChange={event => setCorrectionValues(current => ({...current,[claim.claim_id]:event.target.value}))} aria-label={`Corrected ${claim.field_name.replaceAll('_',' ')}`} /></label>
           <button type="button" disabled={busy || !correctionValues[claim.claim_id]?.trim() || !verificationNotes[claim.claim_id]?.trim()} onClick={() => void correctClaim(claim)}>Save correction</button>
           <div className="claim-review-actions"><button type="button" className="confirm-claim" disabled={busy || claim.verification_status === 'verified'} onClick={() => void updateClaimVerification(claim,'verified')}>Confirm from source</button><button type="button" className="reject-claim" disabled={busy || claim.verification_status === 'rejected'} onClick={() => void updateClaimVerification(claim,'rejected')}>Flag mismatch</button>{claim.verification_status !== 'unverified' && <button type="button" className="reset-claim" disabled={busy} onClick={() => void updateClaimVerification(claim,'unverified')}>Undo review</button>}</div>

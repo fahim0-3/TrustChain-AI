@@ -83,6 +83,146 @@ class ClaimExtractionTests(unittest.TestCase):
         invoice_ids = [claim["value"] for claim in claims if claim["field_name"] == "invoice_id"]
         self.assertEqual(invoice_ids, ["INV-2026-0142"])
 
+    def test_ocr_merged_date_columns_are_parsed_without_polluting_vendor(self):
+        claims = extract(
+            "Nicholson PLC\nFlat 42W, Wright Plain\nVAT No.: IE2680746T\n"
+            "Invoice No.: INV-2026-8425 Bill to\n"
+            "Invoice date: 18 Jun 2026 Francis LLC\nDue date: 18 Jul 2026",
+            "evidence-ocr-date", "en-001.pdf",
+        )
+        values = {claim["field_name"]: claim["value"] for claim in claims}
+        self.assertEqual(values["vendor"], "Nicholson PLC")
+        self.assertEqual(values["date"], "2026-06-18")
+
+        claims = extract(
+            "Griffiths, Black and Martin\nStudio 5, Cook Stravenue\n"
+            "Invoice No.: INV47310\nBill to\n"
+            "Invoice date: 2026-05-02 Chapman Inc",
+            "evidence-ocr-iso-date", "en-007.pdf",
+        )
+        values = {claim["field_name"]: claim["value"] for claim in claims}
+        self.assertEqual(values["vendor"], "Griffiths, Black and Martin")
+        self.assertEqual(values["date"], "2026-05-02")
+
+    def test_french_invoice_labels_and_locale_amount_are_extracted(self):
+        claims = extract(
+            "FACTURE N° : FA97782 Client\n"
+            "Fournisseur: Delannoy\nDate : 13 février 2026 Payet Lenoir SA\n"
+            "Total TTC 61 827,77 EUR",
+            "evidence-fr", "fr-001.pdf",
+        )
+        values = {claim["field_name"]: claim for claim in claims}
+        self.assertEqual(values["invoice_id"]["value"], "FA97782")
+        self.assertEqual(values["vendor"]["value"], "Delannoy")
+        self.assertEqual(values["date"]["value"], "2026-02-13")
+        self.assertEqual((values["amount"]["value"], values["amount"]["currency"]), ("61827.77", "EUR"))
+
+    def test_french_ocr_header_preserves_legal_suffix_and_punctuated_supplier(self):
+        for text, expected in (("Parent Roussel S.A.\nFACTURE\nFacture N° FA11206", "Parent Roussel S.A."),
+                               (": Colas :\nFACTURE\nFacture N° FA42710", "Colas")):
+            with self.subTest(expected=expected):
+                claims = extract(text, "evidence-fr-header", "invoice.pdf")
+                self.assertEqual(next(c["value"] for c in claims if c["field_name"] == "vendor"), expected)
+
+    def test_arabic_invoice_labels_and_three_decimal_tnd_amount_are_extracted(self):
+        claims = extract(
+            "البائع: شركة بديرية للخدمات\nرقم الفاتورة: F38101\n"
+            "تاريخ الفاتورة: 2026-03-04\nالمجموع: 30 183,844 TND",
+            "evidence-ar", "ar-001.pdf",
+        )
+        values = {claim["field_name"]: claim for claim in claims}
+        self.assertEqual(values["vendor"]["value"], "شركة بديرية للخدمات")
+        self.assertEqual(values["invoice_id"]["value"], "F38101")
+        self.assertEqual(values["date"]["value"], "2026-03-04")
+        self.assertEqual((values["amount"]["value"], values["amount"]["currency"]), ("30183.844", "TND"))
+
+    def test_arabic_currency_symbols_and_indic_digits_are_normalized_without_guessing_riyal(self):
+        for text, expected_value, expected_currency in (
+            ("الإجمالي النهائي: ٣٧٬٥٥٧٫٠٠ د.إ", "37557.00", "AED"),
+            ("المجموع: ١٠٬١٧١٫٦١ ج.م", "10171.61", "EGP"),
+            ("Total: SAR 18065.10", "18065.10", "SAR"),
+        ):
+            with self.subTest(currency=expected_currency):
+                claim = next(claim for claim in extract(text, "evidence-ar-currency", "ar.pdf")
+                             if claim["field_name"] == "amount")
+                self.assertEqual((claim["value"], claim["currency"]),
+                                 (expected_value, expected_currency))
+
+        riyal = next(claim for claim in extract("المجموع: ٦٬٢٤٧٫٠٠ ريال", "evidence-riyal", "ar.pdf")
+                     if claim["field_name"] == "amount")
+        self.assertEqual((riyal["value"], riyal["currency"]), ("6247.00", None))
+
+    def test_arabic_decimal_and_grouping_separators_parse_without_truncation(self):
+        for text, expected_value, expected_currency in (
+            ("المجموع: ٣٧٬٥٥٧٫٠٠ د.إ", "37557.00", "AED"),
+            ("المجموع: ١٠٬١٧١٫٦١ ج.م", "10171.61", "EGP"),
+            ("المجموع: ٣٠٬١٨٣٫٨٤٤ TND", "30183.844", "TND"),
+        ):
+            with self.subTest(currency=expected_currency):
+                claim = next(claim for claim in extract(text, "evidence-ar-separators", "ar.pdf")
+                             if claim["field_name"] == "amount")
+                self.assertEqual((claim["value"], claim["currency"]),
+                                 (expected_value, expected_currency))
+
+    def test_sparse_arabic_ocr_fields_keep_source_spans(self):
+        text = ("شركة بديرية للخدمات\nرقم الفاتورة\nF38101\nالتاريخ\n04/03/2026\n"
+                "تاريخ الاستحقاق\n18/04/2026\nالمجموع الجملي\n"
+                "1.974,644 TND\n30 183,844 TND")
+        claims = extract(text, "evidence-ar-ocr", "ar-001.pdf")
+        values = {claim["field_name"]: claim for claim in claims}
+        self.assertEqual(values["invoice_id"]["value"], "F38101")
+        self.assertEqual(values["date"]["value"], "2026-03-04")
+        self.assertEqual((values["amount"]["value"], values["amount"]["currency"]),
+                         ("30183.844", "TND"))
+        for field in ("invoice_id", "date", "amount"):
+            claim = values[field]
+            self.assertIn(text[claim["char_start"]:claim["char_end"]], claim["text_span"])
+
+    def test_arabic_ocr_uses_issue_date_and_total_before_label(self):
+        text = ("رقم الفاتورة\nF-2026-4035\n2026/07/06\nالتاريخ\n"
+                "تاريخ الاستحقاق\n2026/09/04\n24 967,380 TND\n"
+                "1 747,717 TND\n26 715,097 TND\nالمجموع الخملى\nالعملة\nTND")
+        claims = extract(text, "evidence-ar-columns", "ar-008.pdf")
+        values = {claim["field_name"]: claim for claim in claims}
+        self.assertEqual(values["date"]["value"], "2026-07-06")
+        self.assertEqual((values["amount"]["value"], values["amount"]["currency"]),
+                         ("26715.097", "TND"))
+
+    def test_arabic_ocr_does_not_substitute_vat_for_unreadable_total(self):
+        claims = extract("5 446,958 TND\nالمجموع الجملي\n34 115,158 0\nالعملة\nTND",
+                         "evidence-ar-total", "ar-007.pdf")
+        self.assertFalse(any(claim["field_name"] == "amount" for claim in claims))
+
+    def test_french_ocr_total_tic_and_local_date(self):
+        claims = extract("FACTURE\nDate : 06/05/2026\nTotal TIC 7 296,89 EUR",
+                         "evidence-fr-ocr", "fr.pdf")
+        values = {claim["field_name"]: claim for claim in claims}
+        self.assertEqual(values["date"]["value"], "2026-05-06")
+        self.assertEqual((values["amount"]["value"], values["amount"]["currency"]),
+                         ("7296.89", "EUR"))
+
+    def test_ocr_noise_is_not_reported_as_a_supplier(self):
+        claims = extract(
+            "nno:\n_. ae Saint Édith FACTU RE\nN° TVA: FR37129468689\n"
+            "Facture N° : FA97782 Client",
+            "evidence-fr-noise", "fr-001.pdf",
+        )
+        self.assertFalse(any(claim["field_name"] == "vendor" for claim in claims))
+
+        due_date_claims = extract("تاريخ الاستحقاق: 18/04/2026", "evidence-ar-due", "ar-001.pdf")
+        self.assertFalse(any(claim["field_name"] == "date" for claim in due_date_claims))
+
+    def test_ocr_split_invoice_heading_is_not_appended_to_vendor(self):
+        for text, expected in (
+            ("James-Atkinson INVO IC E\n02 Atkins Ville, Leonberg", "James-Atkinson"),
+            ("Johnson-Taylor : IN VOICE\nFlat 33u, Alexander Shore", "Johnson-Taylor"),
+            ("Lopez SARL F ACTU RE\nN° TVA: FR123", "Lopez SARL"),
+        ):
+            with self.subTest(text=text):
+                claims = extract(text, "evidence-vendor-ocr", "invoice.pdf")
+                vendor = next(claim["value"] for claim in claims if claim["field_name"] == "vendor")
+                self.assertEqual(vendor, expected)
+
     def test_amount_with_three_decimal_places_is_not_partially_extracted(self):
         claims = extract("Invoice ID: INV-123\nVendor: Acme\nTotal: INR 1000.999",
                          "evidence-precision", "invoice.txt")

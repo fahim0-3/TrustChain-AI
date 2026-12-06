@@ -36,10 +36,10 @@ from .embeddings import embed_texts
 from .retrieval import fuse
 from .decision_workflow import run_decision, WORKFLOW_VERSION
 from .contracts import (FeedbackRequest, AttributionRequest, ReplayRequest,
-                        ClaimVerificationRequest, ClaimCorrectionRequest)
+                        ClaimVerificationRequest, ClaimCorrectionRequest, MissingClaimRequest)
 from .contradiction_engine import detect
 from .policy_engine import evaluate
-from .decision_audit import audit_proposal, calculate_score, decision_gate
+from .decision_audit import audit_proposal, calculate_score, decision_gate, unverified_arabic_invoice_claims
 from .currency import normalize_currency, parse_amount
 from .ledger import GENESIS_HASH, build_ledger_record, verify_ledger_events
 from .graph_projection import build_case_graph
@@ -207,7 +207,8 @@ async def security_middleware(request, call_next):
                     role = actor["role"]
                     reviewer_only = (path == "/api/v1/reviews/queue"
                                      or path.endswith("/review")
-                                     or path.endswith("/verification") or path.endswith("/correction") or "/feedback" in path
+                                     or path.endswith("/verification") or path.endswith("/correction")
+                                     or path.endswith("/claims") or "/feedback" in path
                                      or "/attribution" in path or "/replay" in path)
                     admin_only = (path.startswith("/api/v1/ledger/")
                                   or (path == "/api/v1/sources" and request.method == "POST"))
@@ -840,6 +841,41 @@ def correct_claim(case_id: str, claim_id: str, body: ClaimCorrectionRequest, req
                   "verification_status": claim.verification_status}
     return result
 
+@app.post("/api/v1/cases/{case_id}/claims")
+def add_missing_claim(case_id: str, body: MissingClaimRequest, request: Request):
+    with SessionLocal() as db:
+        document = db.scalar(select(DocumentRow).join(CaseRow, CaseRow.id == DocumentRow.case_id).where(
+            DocumentRow.id == body.document_id, DocumentRow.case_id == case_id,
+            CaseRow.organization_id == tenant_context.get()))
+        if document is None or body.page > (document.page_count or 1):
+            raise HTTPException(404, "Source document or page not found in this case")
+        if db.scalar(select(ClaimRow.id).where(ClaimRow.case_id == case_id,
+                                                ClaimRow.field_name == body.field_name)) is not None:
+            raise HTTPException(409, "A claim for this field already exists; correct that claim instead")
+        try:
+            value, currency = normalize_replay_value(body.field_name, body.value, None)
+        except (ValueError, TypeError) as error:
+            raise HTTPException(422, f"Invalid {body.field_name}: {error}") from error
+        claim_id = str(uuid.uuid4())
+        note = body.note.strip()
+        if not note:
+            raise HTTPException(422, "Explain where the value appears in the source")
+        db.add(ClaimRow(id=claim_id, case_id=case_id, document_id=document.id,
+                        field_name=body.field_name, normalized_value_json={"value": value},
+                        raw_text="", source_locator_json={"evidence_id": document.id,
+                        "page": body.page, "currency": currency, "correction_note": note,
+                        "corrected_by": request.state.actor["user_id"]},
+                        extraction_confidence=0.0, verification_status="unverified"))
+        db.flush()
+        ledger_add("MISSING_CLAIM_ADDED", claim_id, {"case_id": case_id,
+            "evidence_id": document.id, "page": body.page, "field_name": body.field_name,
+            "value": value, "currency": currency, "review_note": note,
+            "added_by": request.state.actor["user_id"], "verification_status": "unverified"}, db)
+        return {"claim_id": claim_id, "case_id": case_id, "field_name": body.field_name,
+                "value": value, "currency": currency, "evidence_id": document.id,
+                "document_id": document.id, "page": body.page,
+                "correction_note": note, "verification_status": "unverified"}
+
 @app.get("/api/v1/cases/{case_id}/retrieve")
 def retrieve(case_id: str, q: str, request: Request, limit: int = 8):
     if not 1 <= len(q) <= 500 or not 1 <= limit <= 25: raise HTTPException(422, "Invalid query or limit")
@@ -1219,6 +1255,7 @@ def replay_decision(decision_id: str, body: ReplayRequest):
     if any(check["action"] == "REJECT" for check in checks):
         proposed = "REJECT"
     elif (missing or contradictions or processing_pending or unverified_required
+          or unverified_arabic_invoice_claims(case)
           or any(check["action"] == "MANUAL_REVIEW" for check in checks)):
         proposed = "MANUAL_REVIEW"
     else:
