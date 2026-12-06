@@ -484,6 +484,7 @@ function App() {
       }
       const currentCase = await created.json();
       setCaseId(currentCase.id);
+      const unsupportedLanguageFiles: string[] = [];
       for (const [index, file] of files.entries()) {
         setProgressStage(`Uploading document ${index + 1} of ${files.length}…`);
         const form = new FormData();
@@ -493,6 +494,10 @@ function App() {
         if (!uploaded.ok) {
           const error = await uploaded.json();
           throw new Error(error.detail || 'Document upload failed');
+        }
+        const uploadData = await uploaded.json();
+        if (uploadData.document?.extraction_status === 'unsupported_language') {
+          unsupportedLanguageFiles.push(file.name);
         }
       }
       const facts: Record<string, string> = {};
@@ -550,7 +555,9 @@ function App() {
       setPaymentCurrency('INR');
       setPaymentStatus('');
       await refreshStatus();
-      setNotice('Analysis completed. Evidence remains linked to its source.');
+      setNotice(unsupportedLanguageFiles.length
+        ? `Analysis completed. ${unsupportedLanguageFiles.join(', ')} could not be read because only English invoices are supported; they need manual review.`
+        : 'Analysis completed. Evidence remains linked to its source.');
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not reach the API.');
     } finally {
@@ -814,8 +821,11 @@ function App() {
     ['vendor','invoice_id','date','amount','payment_amount','payment_status','category','manager_approval'].includes(claim.field_name)
     && claim.value !== null && claim.value !== undefined && String(claim.value).trim() !== '') ?? [];
   const readableMissing = report?.missing_evidence.map(field => evidenceFieldLabels[field] || field.replaceAll('_',' ')) ?? [];
-  const reportExplanation = !report ? '' : pending
-    ? 'The uploaded document could not be fully read, so its information needs a human check.'
+  const unsupportedLanguage = report?.documents?.some(document => document.extraction_status === 'unsupported_language') ?? false;
+  const reportExplanation = !report ? '' : unsupportedLanguage
+    ? 'This document appears to be in a language the system does not support. Its contents were not used to make the decision.'
+    : pending
+      ? 'The system could not extract readable text from every page. The scan may be faint, blurred, low-resolution, or image-only; a reviewer should inspect the original.'
     : readableMissing.length
       ? `Required information is missing: ${readableMissing.join(', ')}.`
       : report.contradictions.length
@@ -827,8 +837,10 @@ function App() {
             : report.decision === 'APPROVE'
               ? 'Required invoice details were found, configured policy checks passed, and the independent check agreed.'
               : report.reasons?.[0] || 'This case needs a human review before it can be resolved.';
-  const reportNextStep = !report ? '' : pending
-    ? 'Upload a clearer copy of the document, then run the review again.'
+  const reportNextStep = !report ? '' : unsupportedLanguage
+    ? 'Have a reviewer check this document manually or provide an English version.'
+    : pending
+      ? 'Open the original document and check the unreadable page. If it is legible, try a higher-resolution, well-lit scan; if not, have a reviewer transcribe or verify it.'
     : readableMissing.length
       ? `Add evidence for ${readableMissing.join(', ')}, then run the review again.`
       : report.contradictions.length
@@ -931,7 +943,7 @@ function App() {
           <label>Payment record source<select value={paymentSource} onChange={e => setPaymentSource(e.target.value)}><option value="">Unregistered · this record only</option>{sources.map(source => <option key={source.id} value={source.id}>{source.display_name} · {source.reference}</option>)}</select></label>
           {files.length > 0 && <p className="hint">{files.length} document{files.length === 1 ? '' : 's'} selected: {files.map(selected => selected.name).join(', ')}</p>}
           <details className="structured-entry"><summary>Add structured payment record <span>(optional)</span></summary><div className="structured-grid"><label>Vendor<input value={paymentVendor} onChange={e => setPaymentVendor(e.target.value)} placeholder="e.g. Acme Services"/></label><label>Invoice ID<input value={paymentInvoiceId} onChange={e => setPaymentInvoiceId(e.target.value)} placeholder="e.g. INV-1042"/></label><label>Payment amount<input inputMode="decimal" value={paymentAmount} onChange={e => setPaymentAmount(e.target.value)} placeholder="e.g. 1250.00"/></label><label>Currency<select value={paymentCurrency} onChange={e => setPaymentCurrency(e.target.value)}><option value="INR">INR · Indian rupee</option><option value="USD">USD · US dollar</option><option value="EUR">EUR · Euro</option><option value="GBP">GBP · Pound sterling</option></select></label><label>Payment status<select value={paymentStatus} onChange={e => setPaymentStatus(e.target.value)}><option value="">Not provided</option><option value="paid">Paid</option><option value="pending">Pending</option><option value="unpaid">Unpaid</option></select></label></div></details>
-          <p className="hint">Upload several supported documents and optionally add a structured payment record. Unreadable documents stay in review.</p>
+          <p className="hint">English invoices are supported. Other detected languages are sent to manual review without extracting claims. English extraction can still miss details, so check the source before deciding.</p>
           <button disabled={busy} onClick={create}>{busy ? 'Processing…' : 'Create case & analyze'}</button>
           {progressStage && <p className="progress-status" role="status"><span className="progress-spinner"/>{progressStage}</p>}
           {notice && <p className="notice">{notice}</p>}

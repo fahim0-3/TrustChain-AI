@@ -91,6 +91,10 @@ For a JSONL manifest (`file` plus `expected_claims`), pass `--manifest` instead 
 
 We also compared the optional RapidOCR PP-OCRv5 Arabic recognizer with the production path on the six Arabic PDFs in the development manifest. Both returned **0.0000 field F1 and 0/6 exact invoices** (production: 0 TP, 5 FP, 24 FN; RapidOCR: 0 TP, 6 FP, 24 FN). This small, already-used development split does not establish general OCR performance, but the candidate showed no improvement here and is not enabled in the API. Its packages are kept out of the production image; install `evaluations/requirements-ocr.txt` only when rerunning this experiment. Arabic Indic digits and separators are normalized only when present in the OCR text; recognition failures still require manual review.
 
+### Current intake language scope
+
+The upload path now supports English only. Detected Arabic-script and French documents are retained as evidence but marked `unsupported_language`; their text is not used to create claims, and the deterministic gate routes them to manual review. English OCR is not error-free: the 73-file synthetic validation run returned 0.1371 micro F1 and 0/73 exact invoices. This is a scope limit, not an accuracy claim; all extracted English facts still require source verification.
+
 ### Local PDF format check (6 December 2026)
 
 For a labeled PDF/image set, put a `labels.jsonl` file beside the documents. Each line names a relative file and human-checked claims, for example:

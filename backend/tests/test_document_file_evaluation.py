@@ -17,7 +17,7 @@ class DocumentFileEvaluationTests(unittest.TestCase):
                 page.insert_text((72, 72), "Vendor: Example Supplier\nInvoice ID: INV-123\nTotal: INR 1250.00")
                 (root / "invoice.pdf").write_bytes(pdf.tobytes())
             manifest = root / "labels.jsonl"
-            manifest.write_text(json.dumps({"file": "invoice.pdf", "expected_claims": [
+            manifest.write_text("\ufeff" + json.dumps({"file": "invoice.pdf", "expected_claims": [
                 {"field_name": "vendor", "value": "Example Supplier"},
                 {"field_name": "invoice_id", "value": "INV-123"},
                 {"field_name": "amount", "value": "1250.00", "currency": "INR"},

@@ -12,30 +12,24 @@ FRENCH_OCR_MARKERS = re.compile(
     r"\b(?:facture|désignation|echeance|échéance|tva|montant|devise|total ttc)\b",
     re.I,
 )
+ARABIC_SCRIPT = re.compile(r"[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]")
+
+
+class UnsupportedDocumentLanguage(ValueError):
+    pass
+
+
+def _unsupported_language(text: str) -> bool:
+    return bool(ARABIC_SCRIPT.search(text) or FRENCH_OCR_MARKERS.search(text))
 
 
 def _ocr_image(image: Image.Image) -> str:
-    english_text = pytesseract.image_to_string(image, lang="eng", timeout=15)
-    try:
-        script_info = pytesseract.image_to_osd(image, timeout=5)
-    except (RuntimeError, pytesseract.TesseractError, ValueError):
-        script_info = ""
-
-    arabic_currency_page = bool(re.search(r"\b(?:TND|MAD)\b", english_text)) and not re.search(
-        r"\b(?:invoice|facture)\b", english_text, re.I
-    )
-    language = "ara+eng" if "Script: Arabic" in script_info or arabic_currency_page else (
-        "fra" if FRENCH_OCR_MARKERS.search(english_text) else None
-    )
-    if language is None:
-        return english_text
-    try:
-        config = "--psm 11" if language == "ara+eng" else "--psm 6"
-        text = pytesseract.image_to_string(image, lang=language, config=config, timeout=15)
-        return re.sub(r"[\u200e\u200f\u061c]", "", text)
-    except (RuntimeError, pytesseract.TesseractError, ValueError):
-        # Keep the English OCR result when an optional language pack is absent.
-        return english_text
+    # On the current English development set, contrast adjustment/upscaling
+    # reduced extraction F1; retain the rendered image and use block-text mode.
+    english_text = pytesseract.image_to_string(image, lang="eng", config="--psm 6", timeout=20)
+    if ARABIC_SCRIPT.search(english_text) or _unsupported_language(english_text):
+        raise UnsupportedDocumentLanguage("Only English invoice documents are currently supported")
+    return english_text
 
 
 class DocumentParsingError(ValueError):
@@ -52,14 +46,21 @@ def extract_pages(data: bytes, mime_type: str) -> tuple[list[tuple[int, str]], s
                     raise DocumentParsingError("PDF exceeds the 50-page limit")
                 pages = []
                 total = 0
+                unsupported_language = False
                 for number, page in enumerate(document, 1):
                     text = page.get_text("text")
-                    if not text.strip():
+                    if text.strip() and _unsupported_language(text):
+                        unsupported_language = True
+                        text = ""
+                    elif not text.strip():
                         try:
-                            pixmap = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+                            pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
                             image = Image.open(io.BytesIO(pixmap.tobytes("png")))
                             text = _ocr_image(image)
-                        except (RuntimeError, pytesseract.TesseractError, ValueError):
+                        except UnsupportedDocumentLanguage:
+                            unsupported_language = True
+                            text = ""
+                        except (OSError, RuntimeError, pytesseract.TesseractError, ValueError):
                             text = ""
                     total += len(text)
                     if total > MAX_TEXT_CHARS:
@@ -68,7 +69,8 @@ def extract_pages(data: bytes, mime_type: str) -> tuple[list[tuple[int, str]], s
         except (fitz.FileDataError, fitz.EmptyFileError) as error:
             raise DocumentParsingError("PDF could not be parsed") from error
         # A readable page does not make the whole PDF complete when another page failed OCR.
-        status = "complete" if pages and all(text.strip() for _, text in pages) else "ocr_required"
+        status = ("unsupported_language" if unsupported_language else
+                  "complete" if pages and all(text.strip() for _, text in pages) else "ocr_required")
         return pages, status
     if mime_type in {"text/plain", "text/csv", "application/json"}:
         try:
@@ -77,6 +79,8 @@ def extract_pages(data: bytes, mime_type: str) -> tuple[list[tuple[int, str]], s
             raise DocumentParsingError("Text document must use UTF-8") from error
         if len(text) > MAX_TEXT_CHARS:
             raise DocumentParsingError("Text exceeds the extraction limit")
+        if _unsupported_language(text):
+            return [(1, "")], "unsupported_language"
         return [(1, text)], "complete" if text.strip() else "empty"
     if mime_type in {"image/png", "image/jpeg"}:
         try:
@@ -84,6 +88,8 @@ def extract_pages(data: bytes, mime_type: str) -> tuple[list[tuple[int, str]], s
                 if image.width * image.height > 20_000_000:
                     raise DocumentParsingError("Image exceeds pixel limit")
                 text = _ocr_image(image.convert("RGB"))
+        except UnsupportedDocumentLanguage:
+            return [(1, "")], "unsupported_language"
         except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
             raise DocumentParsingError("Image could not be parsed") from error
         except (RuntimeError, pytesseract.TesseractError):

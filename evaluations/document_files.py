@@ -25,7 +25,8 @@ def fact_key(claim: dict) -> tuple[str, str, str | None]:
 
 def score_files(manifest: Path) -> dict:
     base = manifest.resolve().parent
-    records = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()
+    # Windows PowerShell 5 writes UTF-8 with a BOM for Set-Content -Encoding utf8.
+    records = [json.loads(line) for line in manifest.read_text(encoding="utf-8-sig").splitlines()
                if line.strip()]
     if not records:
         raise ValueError("Manifest is empty")

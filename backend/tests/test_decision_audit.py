@@ -83,6 +83,8 @@ class DecisionAuditTests(unittest.TestCase):
         self.assertEqual(decision_gate(reject_case, reject_checks, [], {"verdict": "DISAGREE"}, score)[0], "REJECT")
         reject_case["documents"] = [{"id": "doc", "extraction_status": "ocr_required"}]
         self.assertEqual(decision_gate(reject_case, reject_checks, [], {"verdict": "AGREE"}, score)[0], "MANUAL_REVIEW")
+        reject_case["documents"] = [{"id": "doc", "extraction_status": "unsupported_language"}]
+        self.assertEqual(decision_gate(reject_case, reject_checks, [], {"verdict": "AGREE"}, score)[0], "MANUAL_REVIEW")
         self.assertEqual(decision_gate(self.case, self.checks, [], {"verdict": "DISAGREE"}, score)[0], "MANUAL_REVIEW")
 
     def test_rejected_extracted_claim_requires_manual_review(self):

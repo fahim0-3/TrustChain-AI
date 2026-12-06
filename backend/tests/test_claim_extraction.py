@@ -223,6 +223,21 @@ class ClaimExtractionTests(unittest.TestCase):
                 vendor = next(claim["value"] for claim in claims if claim["field_name"] == "vendor")
                 self.assertEqual(vendor, expected)
 
+    def test_vendor_prefers_full_name_after_short_brand_heading(self):
+        claims = extract("Apex\nApex Solutions\nVAT No.: 123456\nInvoice # INV-24097",
+                         "evidence-vendor-brand", "invoice.pdf")
+        vendor = next(claim["value"] for claim in claims if claim["field_name"] == "vendor")
+        self.assertEqual(vendor, "Apex Solutions")
+
+    def test_ocr_vendor_suffix_ends_supplier_before_buyer_column(self):
+        claims = extract(
+            "Seller Customer Inv. Number\n"
+            "Vertex Technologies Ine, Pioneer Group Ltd, INV-39493",
+            "evidence-vendor-columns", "invoice.pdf",
+        )
+        vendor = next(claim["value"] for claim in claims if claim["field_name"] == "vendor")
+        self.assertEqual(vendor, "Vertex Technologies Ine")
+
     def test_amount_with_three_decimal_places_is_not_partially_extracted(self):
         claims = extract("Invoice ID: INV-123\nVendor: Acme\nTotal: INR 1000.999",
                          "evidence-precision", "invoice.txt")
@@ -240,6 +255,37 @@ class ClaimExtractionTests(unittest.TestCase):
                 amounts = [claim for claim in claims if claim["field_name"] == "amount"]
                 self.assertEqual([(claim["value"], claim["currency"]) for claim in amounts],
                                  [(expected, currency)])
+
+    def test_prefers_due_total_and_ignores_subtotal_and_net_amount(self):
+        claims = extract(
+            "Sub Total 46,212.10 $\nNet Amount 23,735.78 $\n"
+            "Grand Total 50,866.94 $\nTotal Due 22,593.71 $",
+            "evidence-final-total", "invoice.pdf",
+        )
+        amounts = [claim["value"] for claim in claims if claim["field_name"] == "amount"]
+        self.assertEqual(amounts, ["50866.94", "22593.71"])
+
+    def test_ocr_invoice_number_labels_and_inv_dot_value(self):
+        for text, expected in (
+            ("Inv. Number: INV-36082", "INV-36082"),
+            ("Invoice # INV-83390", "INV-83390"),
+            ("Invoice Number: INV.13632", "INV-13632"),
+        ):
+            with self.subTest(text=text):
+                claims = extract(text, "evidence-invoice-id-ocr", "invoice.pdf")
+                self.assertEqual([c["value"] for c in claims if c["field_name"] == "invoice_id"],
+                                 [expected])
+
+    def test_ocr_date_labels_parse_unambiguous_dates_and_skip_ambiguous_dates(self):
+        for text, expected in (
+            ("Issue Date: 21/10/2024", "2024-10-21"),
+            ("Date 2025-05-08", "2025-05-08"),
+            ("Invoice Date: 9/7/2025", None),
+        ):
+            with self.subTest(text=text):
+                claims = extract(text, "evidence-date-ocr", "invoice.pdf")
+                dates = [c["value"] for c in claims if c["field_name"] == "date"]
+                self.assertEqual(dates, [expected] if expected else [])
 
     def test_amount_column_header_does_not_consume_next_line_quantity(self):
         claims = extract("Description Qty Unit Price Amount\nWidget 2 10.00 20.00\n",

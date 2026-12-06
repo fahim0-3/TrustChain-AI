@@ -8,11 +8,11 @@ from .currency import CURRENCY_PATTERN, normalize_currency, parse_amount
 
 
 INVOICE_ID_PATTERN = re.compile(
-    r"(?<!\w)(?:invoice|inv|bill|facture|رقم[ \t]*[.:]?[ \t]*الفاتورة|فاتورة)\b[ \t]*(?:(?:id|no\.?|number|n[ \t]*[°º]|رقم|#)[ \t]*(?:[:#=°º][ \t]*|\s+)|[:#=°º][ \t]*)(?=[A-Z0-9-]*\d)([A-Z0-9][A-Z0-9-]{2,})\b",
+    r"(?<!\w)(?:invoice|inv(?:\.|\b)|bill|facture|رقم[ \t]*[.:]?[ \t]*الفاتورة|فاتورة)[ \t]*(?:(?:id|no\.?|number|n[ \t]*[°º]|رقم|#)[ \t]*(?:[:#=°º][ \t]*|\s+)|[:#=°º][ \t]*)(?=[A-Z0-9.-]*\d)([A-Z0-9][A-Z0-9.-]{2,})\b",
     re.I,
 )
 DATE_PATTERN = re.compile(
-    r"(?im)^[ \t]*(?:invoice[ \t]+date|date[ \t]+of[ \t]+(?:issue|invoice)|date[ \t]+de[ \t]+facture|date[ \t]+d[\'’]?(?:émission|emission)|تاريخ(?:[ \t]+الفاتورة)?(?![ \t]+الاستحقاق)|issued|date)"
+    r"(?im)^[ \t]*(?:invoice[ \t]+date|issue[ \t]+date|date[ \t]+of[ \t]+(?:issue|invoice)|date[ \t]+de[ \t]+facture|date[ \t]+d[\'’]?(?:émission|emission)|تاريخ(?:[ \t]+الفاتورة)?(?![ \t]+الاستحقاق)|issued|date)"
     r"[ \t]*[:=#;]?[ \t]*(?:\r?\n[ \t]*)?(?P<value>[^\r\n]{1,60})[ \t]*$"
 )
 DATE_VALUE_PATTERN = re.compile(
@@ -38,7 +38,7 @@ AMOUNT_PATTERN = re.compile(
 VENDOR_LABEL_PATTERN = re.compile(r"(?:vendor|supplier|fournisseur|vendeur|البائع|المورد)\s*[:=]\s*([^\r\n,;]{2,80})", re.I)
 BUYER_HEADING_PATTERN = re.compile(r"^\s*(?:bill(?:ed)?\s+to|sold\s+to|customer|client|acheteur|المشتري|العميل)\b", re.I)
 HEADER_METADATA_PATTERN = re.compile(
-    r"^\s*(?:a fictional company|n[°º]\s*(?:tva|[:#])|tax\s+no\.?|invoice\s+(?:no\.?|number|id|date)|"
+    r"^\s*(?:a fictional company|seller\b|supplier\b|customer\b|n[°º]\s*(?:tva|[:#])|tax\s+no\.?|invoice\s+(?:no\.?|number|id|date)|"
     r"date\b|due\b|issued\b|devise\b|po\s+number|terms\b|accounts?@|www\.)",
     re.I,
 )
@@ -50,7 +50,7 @@ HEADER_TRAILING_METADATA_PATTERN = re.compile(
     re.I,
 )
 VENDOR_SUFFIX_PATTERN = re.compile(
-    r"\b(?:private\s+limited|pvt\.?\s+Ltd\.?|limited|ltd\.?|incorporated|inc\.?|"
+    r"\b(?:private\s+limited|pvt\.?\s+Ltd\.?|limited|ltd\.?|incorporated|inc\.?|ine\.?|"
     r"corporation|corp\.?|llc|llp|gmbh|co\.?)(?=$|[^a-z])",
     re.I,
 )
@@ -113,7 +113,8 @@ def _header_vendor(text: str) -> tuple[str, int, int] | None:
         line = line_match.group(0)
         if BUYER_HEADING_PATTERN.match(line):
             return fallback
-        if INVOICE_ID_PATTERN.search(line) or DATE_PATTERN.match(line):
+        if DATE_PATTERN.match(line) or (INVOICE_ID_PATTERN.search(line)
+                                        and not VENDOR_SUFFIX_PATTERN.search(line)):
             return fallback
         candidate = re.sub(r"\b(?:tax\s+|commercial\s+)invoice\b", "", line, flags=re.I)
         # OCR may split the invoice heading; exclude it and following date,
@@ -139,7 +140,12 @@ def _header_vendor(text: str) -> tuple[str, int, int] | None:
             value = value.rstrip(".")
         if HEADER_ADDRESS_PATTERN.search(value):
             return fallback
-        if fallback is None and len(value) <= 80 and any(character.isalpha() for character in value):
+        if (fallback and value.casefold().startswith(fallback[0].casefold() + " ")
+                and len(value) <= 80 and any(character.isalpha() for character in value)):
+            # OCR layouts sometimes print a short brand heading above the full supplier name.
+            start = line_match.start() + len(line) - len(line.lstrip())
+            fallback = (value, start, start + len(value))
+        elif fallback is None and len(value) <= 80 and any(character.isalpha() for character in value):
             start = line_match.start() + len(line) - len(line.lstrip())
             fallback = (value, start, start + len(value))
     return fallback
@@ -163,7 +169,8 @@ def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str,
                            "extraction_confidence": .72, "entity_key": filename})
 
     for match in INVOICE_ID_PATTERN.finditer(text):
-        claims.append({"evidence_id": eid, "field_name": "invoice_id", "value": match.group(1),
+        invoice_id = re.sub(r"^(INV|FA)\.(?=\d)", r"\1-", match.group(1), flags=re.I)
+        claims.append({"evidence_id": eid, "field_name": "invoice_id", "value": invoice_id,
                        "currency": None, "document_id": eid, "page": page,
                        "char_start": match.start(), "char_end": match.end(),
                        "text_span": text[max(0, match.start()-50):match.end()+50],
@@ -196,6 +203,9 @@ def extract(text: str, eid: str, filename: str, page: int = 1) -> list[dict[str,
                        "extraction_confidence": .72, "entity_key": filename})
 
     for match in AMOUNT_PATTERN.finditer(text):
+        prefix = text[max(0, match.start()-16):match.start()]
+        if re.search(r"(?:sub\s+|net\s+|line\s+)$", prefix, re.I):
+            continue
         currency_before = normalize_currency(match.group("currency_before"))
         currency_after = normalize_currency(match.group("currency_after"))
         currency = currency_before or currency_after
