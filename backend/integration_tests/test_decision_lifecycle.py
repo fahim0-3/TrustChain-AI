@@ -111,6 +111,38 @@ class DecisionLifecycleTests(unittest.TestCase):
         self.assertNotIn(first.json()["id"],
                          [item["case_id"] for item in self.request("GET", "/cases")["items"]])
 
+    def test_case_search_status_and_pagination_preserve_access_scope(self):
+        organization = uuid.uuid4().hex
+        headers = {name: {"Authorization": f"Bearer {issue_session(name, role, organization)}"}
+                   for name, role in (("owner", "submitter"), ("other", "submitter"), ("reviewer", "reviewer"))}
+        ids = []
+        for actor, title in (("owner", "Travel 100%_paid"), ("owner", "Travel 100XXpaid"),
+                             ("other", "Travel 100%_paid")):
+            created = self.client.post("/api/v1/cases", headers=headers[actor], json={"title": title})
+            self.assertEqual(created.status_code, 200, created.text)
+            ids.append(created.json()["id"])
+        changed = self.client.post(f"/api/v1/cases/{ids[0]}/review", headers=headers["reviewer"],
+                                   json={"status": "IN_REVIEW", "note": "Checking invoice", "assigned_to": "reviewer"})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        def search(actor, **params):
+            result = self.client.get("/api/v1/cases", headers=headers[actor], params=params)
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()
+        # Percent and underscore are literal search characters, not SQL wildcards.
+        literal = search("owner", q="  TRAVEL 100%_paid  ")
+        self.assertEqual(literal["total"], 1)
+        self.assertEqual(literal["items"][0]["case_id"], ids[0])
+        filtered = search("reviewer", q="Travel", review_status="IN_REVIEW")
+        self.assertEqual([item["case_id"] for item in filtered["items"]], [ids[0]])
+        first = search("reviewer", q="Travel", limit=1)
+        second = search("reviewer", q="Travel", limit=1, offset=1)
+        self.assertEqual(first["total"], 3)
+        self.assertNotEqual(first["items"][0]["case_id"], second["items"][0]["case_id"])
+        self.assertEqual(search("other", review_status="IN_REVIEW")["total"], 0)
+        self.assertEqual(self.request("GET", "/cases?q=Travel%20100")["total"], 0)
+        for params in ({"q": "x" * 201}, {"review_status": "INVALID"}, {"offset": -1}):
+            self.assertEqual(self.client.get("/api/v1/cases", headers=headers["owner"], params=params).status_code, 422)
+
     def test_duplicate_preflight_and_upload_are_scoped_to_actor(self):
         organization = uuid.uuid4().hex
         content = f"Vendor: Duplicate supplier\nInvoice ID: {uuid.uuid4().hex}\nTotal: INR 10.00".encode()
@@ -183,6 +215,10 @@ class DecisionLifecycleTests(unittest.TestCase):
             self.assertTrue(all(hit["document_id"] == document_id for hit in result["results"]))
             self.assertIn("Lifecycle", result["results"][0]["text"])
             self.assertEqual(result["results"][0]["page_number"], 1)
+            # Full-text search indexes 1000.00 as one token; people also search 1000.
+            numeric = self.request("GET", f"/cases/{case_id}/retrieve?mode=lexical&q=1000")
+            self.assertEqual(numeric["results"][0]["document_id"], document_id)
+            self.assertIn("1000.00", numeric["results"][0]["text"])
             empty = self.request("GET", f"/cases/{case_id}/retrieve?mode=lexical&q=nothingmatchesxyz")
             self.assertEqual(empty["results"], [])
             model.assert_not_called()

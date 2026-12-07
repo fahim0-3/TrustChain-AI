@@ -20,7 +20,7 @@ GitHub Actions builds backend and frontend containers, runs backend unit tests a
 
 ## Demo walkthrough
 
-1. In **Guided scenario lab**, choose **Clean approval**, **Payment conflict**, **Missing evidence**, or **Prompt injection**, then click **Create case & analyze**. Each fixture runs through the real upload API; inspect the decision, audit verdict, score components, and evidence graph.
+1. Open **New case → Try a sample case**, choose **Clean approval**, **Payment conflict**, **Missing evidence**, or **Prompt injection**, then click **Create case & analyze**. Each fixture runs through the real upload API; inspect the decision, audit verdict, score components, and evidence graph.
 2. Record a verified outcome through the workspace controls.
 3. Choose a claim, enter a corrected value, and run a replay; compare the result to the original.
 4. Export the report and check `/api/v1/ledger/verify` for ledger integrity.

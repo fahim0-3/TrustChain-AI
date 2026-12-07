@@ -732,13 +732,21 @@ def policy_unavailable_report(case: dict[str, Any]) -> dict[str, Any]:
     }
 
 @app.get("/api/v1/cases")
-def list_cases(request: Request, limit: int = 25, offset: int = 0):
+def list_cases(request: Request, limit: int = 25, offset: int = 0, q: str = "",
+               review_status: Literal["OPEN", "IN_REVIEW", "RESOLVED"] | None = None):
     if limit < 1 or limit > 100 or offset < 0:
         raise HTTPException(422, "Limit must be between 1 and 100 and offset cannot be negative")
+    q = q.strip()
+    if len(q) > 200:
+        raise HTTPException(422, "Case search must be 200 characters or fewer")
     with SessionLocal() as db:
         conditions = [CaseRow.organization_id == tenant_context.get()]
         if request.state.actor["role"] == "submitter":
             conditions.append(CaseRow.created_by == request.state.actor["user_id"])
+        if q:
+            conditions.append(func.lower(CaseRow.title).contains(q.lower(), autoescape=True))
+        if review_status:
+            conditions.append(CaseRow.review_status == review_status)
         total = db.scalar(select(func.count()).select_from(CaseRow).where(*conditions)) or 0
         cases = db.scalars(select(CaseRow).where(*conditions)
                            .order_by(CaseRow.created_at.desc(), CaseRow.id.desc())

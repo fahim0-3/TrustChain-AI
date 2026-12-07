@@ -266,10 +266,13 @@ def load_chunks(db: Session, case_id: str) -> list[dict]:
     return [{"id": c.id, "document_id": c.document_id, "page_number": c.page_number, "char_start": c.char_start, "char_end": c.char_end, "text": c.text, "extraction_confidence": c.extraction_confidence} for c in rows]
 
 def lexical_retrieve(db: Session, case_id: str, query: str, limit: int = 8) -> list[dict]:
+    # Literal fragments also find references and amounts that full-text search treats as whole tokens.
     statement = text("""SELECT c.id, c.document_id, c.page_number, c.char_start, c.char_end, c.text,
         ts_rank_cd(c.lexical_tsv, plainto_tsquery('english', :query)) AS score
         FROM document_chunks c JOIN documents d ON d.id = c.document_id
-        WHERE d.case_id = :case_id AND c.lexical_tsv @@ plainto_tsquery('english', :query)
+        WHERE d.case_id = :case_id AND (
+            c.lexical_tsv @@ plainto_tsquery('english', :query)
+            OR strpos(lower(c.text), lower(:query)) > 0)
         ORDER BY score DESC, c.id LIMIT :limit""")
     rows = db.execute(statement, {"case_id": case_id, "query": query, "limit": limit}).mappings().all()
     return [dict(row) for row in rows]

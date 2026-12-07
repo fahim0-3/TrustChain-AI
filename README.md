@@ -9,7 +9,7 @@ The project targets SNH'26 AI challenge **SNH-AI-05: TrustChain AI: Self-Auditin
 1. Copy `.env.example` to `.env` if you want to override defaults.
 2. Run `docker compose up --build`.
 3. Open `http://localhost:5173`; API docs are at `http://localhost:8001/docs`.
-4. Sign in with one of the demo accounts configured in `.env.example`: `demo-submitter` / `demo-submit-change-me`, `demo-reviewer` / `demo-review-change-me`, or `demo-admin` / `demo-admin-change-me`. The `workspace` reviewer account uses `local-demo-change-me` in the sample `APP_USERS_JSON`; if you remove that setting, it uses `APP_DEMO_PASSWORD`. In the **Guided scenario lab**, choose a synthetic case and click **Create case & analyze** to run it through the normal upload and analysis workflow.
+4. Sign in with one of the demo accounts configured in `.env.example`: `demo-submitter` / `demo-submit-change-me`, `demo-reviewer` / `demo-review-change-me`, or `demo-admin` / `demo-admin-change-me`. The `workspace` reviewer account uses `local-demo-change-me` in the sample `APP_USERS_JSON`; if you remove that setting, it uses `APP_DEMO_PASSWORD`. Open **New case → Try a sample case**, choose a synthetic case and click **Create case & analyze** to run it through the normal upload and analysis workflow.
 
 The sample password and database/object-store credentials are for local development only. Never use them in a public deployment.
 
@@ -21,14 +21,14 @@ The workspace includes a prioritized human-review queue, four synthetic judge sc
 
 - **What needs attention** lists missing fields, unverified or rejected claims, source problems, conflicts, policy findings, and stale reports. Its buttons open the appropriate review action. The checklist cannot approve a case or override the decision gate.
 - **What changed between decisions?** compares two saved operational decisions from the same case, including their saved claim values/statuses, document lists, policy versions/findings, conflicts, and score inputs. It defaults to the previous saved decision, supports older pages, and never substitutes live claims for missing historical snapshots.
-- **Find text in this case** searches PostgreSQL's extracted text and opens the matching original/page. It explicitly uses `mode=lexical`, without an embedding/model call. Unreadable or unextracted text is not searchable.
+- **Find text in this case** searches PostgreSQL's extracted text (including literal amount/reference fragments) and opens the matching original/page. It explicitly uses `mode=lexical`, without an embedding/model call. Unreadable or unextracted text is not searchable.
 - **Duplicate document warning** checks exact file hashes before creating a case. It offers the accessible existing case or continuation with a required reason. Re-upload reasons and matched document IDs enter the ledger. This detects identical bytes, not altered scans or fraud. Warnings obey organization and submitter ownership permissions.
 
 Use **Attach evidence to this case** to add a source to an existing case, then verify its claims and analyze again. Existing saved decisions stay unchanged. An unreadable original still requires manual review; attaching another file does not silently remove that extraction block.
 
 `POST /api/v1/documents/duplicates` accepts `{"hashes":["<64-character SHA-256 hex>"]}` (at most 20), returning up to 50 accessible document/case matches. Uploads now return HTTP 409 for an accessible exact duplicate unless multipart `duplicate_reason` contains a nonblank reason (maximum 1,000 characters). API clients that intentionally re-upload identical files must supply that reason. The server hashes bytes itself and rechecks under a transaction lock; the browser preflight is advisory.
 
-Run frontend behavior checks with `cd frontend && npm test`; no new dependencies or database migrations are required. The frontend Docker build also runs these tests. Upload/analysis retries with the same intake draft reuse its saved case and completed upload steps while the page remains open; saved cases remain available through Case history after a reload.
+Run frontend behavior checks with `cd frontend && npm test`; no new dependencies or database migrations are required. The frontend Docker build also runs these tests. Upload/analysis retries with the same intake draft reuse its saved case and completed upload steps while the page remains open; saved cases remain available through **Cases** after a reload.
 
 ## Runtime configuration
 
@@ -42,7 +42,11 @@ Compose uses `DOCKER_SUBNET` and `FRONTEND_PROXY_IP` to put Nginx on a dedicated
 
 ## Workspace navigation
 
-The signed-in workspace uses in-app navigation for overview, review queue, case history, new decisions, and the audit ledger. Opening a decision from history loads its evidence, report, graph, and timeline in the workspace. These views are application state rather than separate path-based deep links.
+The horizontal navigation provides **Overview**, **Cases**, and reviewer/admin **Review queue**. **New case** opens intake; the **Workspace** menu contains **Issuers**, **Quality insights**, and the admin **Audit ledger**. The account menu contains the signed-in identity, role, and sign-out action. The sidebar has been removed.
+
+An open case has focused sections: **Summary**, **Source review**, **Evidence**, **Decision history**, **Outcomes & replay**, and **Audit & graph**. Submitters see only the sections available to their role. **Export** contains the JSON trace and decision passport. Optional payment fields, corrections, technical metadata, and long histories expand only when needed. Case tables become labeled cards on phones.
+
+Views and saved case sections use query-string links, such as `?view=case&decision=<decision-uuid>&tab=evidence`. Reload and browser back/forward restore the selected view. Authorization is checked by the API; a shared link never grants access. **Cases** supports case-insensitive name search and review-status filters across the stored list, with bounded server-side pagination.
 
 The migrations create the foundation schema for cases, documents, page chunks, entities, claims, policies, policy checks, contradictions, decisions, audits, outcomes, attributions, reliability, ledger events, replays, and evidence relations. Chunks have a 384-dimensional pgvector column and PostgreSQL full-text indexes. Compose applies migrations before starting the API. Uploaded bytes use a storage interface, defaulting to a Docker volume. Set `OBJECT_STORAGE_BACKEND=s3` to use the bundled S3-compatible store. The service uses [Silo](https://github.com/pgsty/silo), a maintained MinIO-compatible fork. Text, CSV, JSON, and PDFs use deterministic extraction with page references; scanned PDFs and images use bounded Tesseract OCR and stay in review if extraction is incomplete. A configurable proposal provider is optional; deterministic policy, independent audit, and the final decision gate remain authoritative.
 
@@ -52,7 +56,7 @@ The runtime combines React/Vite, FastAPI, PostgreSQL 16 with pgvector, Alembic m
 
 ## API discovery and browsing
 
-API discovery is available at `GET /api/v1` (public route catalog); interactive request examples are available at `/docs`. Authenticated clients can browse cases with `GET /api/v1/cases?limit=20&offset=0` and decisions with `GET /api/v1/decisions?decision=MANUAL_REVIEW&limit=20&offset=0`; decisions also support a `case_id` filter. Both list routes return `items`, `total`, `limit`, and `offset`. Obtain a bearer token from `POST /api/v1/auth/session` before calling workspace routes.
+API discovery is available at `GET /api/v1` (public route catalog); interactive request examples are available at `/docs`. Authenticated clients can browse cases with `GET /api/v1/cases?limit=20&offset=0` and decisions with `GET /api/v1/decisions?decision=MANUAL_REVIEW&limit=20&offset=0`; decisions also support a `case_id` filter. Both list routes return `items` and `total`; the decision list also returns `limit` and `offset`. The case list accepts `q` (up to 200 characters) and `review_status=OPEN|IN_REVIEW|RESOLVED`. Search treats `%` and `_` as literal characters. Obtain a bearer token from `POST /api/v1/auth/session` before calling workspace routes.
 
 ## Core API workflows
 
