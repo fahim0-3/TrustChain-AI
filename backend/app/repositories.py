@@ -349,19 +349,46 @@ def save_decision(db: Session, report: dict):
     db.add(Decision(id=report["decision_id"], case_id=report["case_id"], decision=report["decision"], report_json=report, trust_score=report["trust_score"])); db.flush()
 
 def append_ledger(db: Session, event: dict):
-    db.add(LedgerEvent(sequence_no=event["sequence_no"], event_type=event["event_type"], organization_id=event.get("organization_id", "demo"), entity_id=event["entity_id"], payload_canonical_json=json.dumps(event["payload"],sort_keys=True,separators=(",",":"),ensure_ascii=False), previous_hash=event["previous_hash"], event_hash=event["event_hash"])); db.flush()
+    db.add(LedgerEvent(sequence_no=event["sequence_no"], event_type=event["event_type"],
+                       organization_id=event["organization_id"], entity_id=event["entity_id"],
+                       payload_canonical_json=json.dumps(event["payload"], sort_keys=True,
+                                                         separators=(",", ":"), ensure_ascii=False),
+                       previous_hash=event["previous_hash"], event_hash=event["event_hash"],
+                       organization_sequence_no=event["organization_sequence_no"],
+                       organization_previous_hash=event["organization_previous_hash"],
+                       organization_event_hash=event["organization_event_hash"]))
+    db.flush()
 
-def read_ledger(db: Session) -> list[dict]:
-    rows = db.scalars(select(LedgerEvent).order_by(LedgerEvent.sequence_no)).all()
-    return [{"sequence_no":r.sequence_no,"event_type":r.event_type,"entity_id":r.entity_id,"payload":json.loads(r.payload_canonical_json),"previous_hash":r.previous_hash,"event_hash":r.event_hash,"created_at":r.created_at.isoformat()} for r in rows]
+def ledger_head(db: Session) -> dict | None:
+    row = db.scalar(select(LedgerEvent).order_by(LedgerEvent.sequence_no.desc()).limit(1))
+    return {"sequence_no": row.sequence_no, "event_hash": row.event_hash} if row else None
+
+def organization_ledger_head(db: Session, organization_id: str) -> dict | None:
+    row = db.scalar(select(LedgerEvent).where(LedgerEvent.organization_id == organization_id)
+                    .order_by(LedgerEvent.organization_sequence_no.desc()).limit(1))
+    return ({"sequence_no": row.organization_sequence_no,
+             "event_hash": row.organization_event_hash} if row else None)
+
+def read_organization_ledger(db: Session, organization_id: str) -> list[dict]:
+    rows = db.scalars(select(LedgerEvent).where(LedgerEvent.organization_id == organization_id)
+                      .order_by(LedgerEvent.organization_sequence_no)).all()
+    return [{"organization_id": row.organization_id,
+             "organization_sequence_no": row.organization_sequence_no,
+             "event_type": row.event_type, "entity_id": row.entity_id,
+             "payload": json.loads(row.payload_canonical_json),
+             "organization_previous_hash": row.organization_previous_hash,
+             "organization_event_hash": row.organization_event_hash}
+            for row in rows]
 
 def read_ledger_page(db: Session, limit: int = 50, offset: int = 0, organization_id: str | None = None) -> list[dict]:
-    query = select(LedgerEvent).order_by(LedgerEvent.sequence_no.desc())
+    query = select(LedgerEvent).order_by(LedgerEvent.organization_sequence_no.desc())
     if organization_id is not None:
         query = query.where(LedgerEvent.organization_id == organization_id)
     rows = db.scalars(query.limit(limit).offset(offset)).all()
-    return [{"sequence_no":r.sequence_no,"event_type":r.event_type,"entity_id":r.entity_id,
-             "previous_hash":r.previous_hash,"event_hash":r.event_hash,"created_at":r.created_at.isoformat()} for r in rows]
+    return [{"sequence_no": r.organization_sequence_no, "event_type": r.event_type,
+             "entity_id": r.entity_id, "previous_hash": r.organization_previous_hash,
+             "event_hash": r.organization_event_hash, "created_at": r.created_at.isoformat()}
+            for r in rows]
 
 def ledger_tip(db: Session, organization_id: str | None = None):
     query = select(func.count(LedgerEvent.sequence_no))

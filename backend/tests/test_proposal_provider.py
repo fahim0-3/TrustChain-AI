@@ -38,6 +38,24 @@ class ProposalProviderTests(unittest.TestCase):
         self.assertEqual(proposal["provider_id"], "deterministic")
         self.assertEqual(proposal["provider_fallback_reason"], "provider_not_configured")
 
+    def test_auto_provider_selects_configured_groq_and_default_model(self):
+        output = {"decision": "APPROVE", "rationale": "Evidence supports the proposal.",
+                  "evidence_ids": ["source-1"]}
+        with patch.dict("os.environ", {"LLM_PRIMARY_PROVIDER": "auto",
+                                        "GROQ_API_KEY": "test-groq-key", "LLM_MODEL": ""}, clear=True), \
+             patch("app.proposal_provider._call_groq", return_value=(output, {})) as call:
+            proposal = propose_with_provider(CASE, [], [], [], FALLBACK)
+        self.assertEqual(proposal["provider_id"], "groq")
+        self.assertEqual(proposal["model_id"], "openai/gpt-oss-20b")
+        self.assertIsNone(proposal["provider_fallback_reason"])
+        self.assertEqual(call.call_args.args[0], "openai/gpt-oss-20b")
+
+    def test_auto_provider_without_credentials_keeps_safe_deterministic_path(self):
+        with patch.dict("os.environ", {"LLM_PRIMARY_PROVIDER": "auto"}, clear=True):
+            proposal = propose_with_provider(CASE, [], [], [], FALLBACK)
+        self.assertEqual(proposal["provider_id"], "deterministic")
+        self.assertEqual(proposal["provider_fallback_reason"], "provider_not_configured")
+
     def test_openai_structured_proposal_is_accepted_with_case_citations(self):
         output = {"decision": "APPROVE", "rationale": "Evidence supports the proposal.",
                   "evidence_ids": ["source-1"]}

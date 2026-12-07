@@ -10,6 +10,7 @@ import base64
 import logging
 import re
 import fitz
+import threading
 from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -21,12 +22,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 from sqlalchemy.engine import make_url
+from sqlalchemy import case, delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from .database import DATABASE_URL, check_database, SessionLocal
 from . import repositories
 from .models import Case as CaseRow, Claim as ClaimRow, Document as DocumentRow, LedgerEvent as LedgerEventRow
 from .models import Decision as DecisionRow, Audit as AuditRow, Outcome as OutcomeRow, Attribution as AttributionRow, Replay as ReplayRow
-from .models import EvidenceSource
-from sqlalchemy import func, select, text
+from .models import EvidenceSource, ApiRateLimitBucket
 from .document_text import extract_pages, DocumentParsingError
 from .claim_extraction import extract
 from .policy_config import load_bundle, resolve_bundle
@@ -41,7 +43,8 @@ from .contradiction_engine import detect
 from .policy_engine import evaluate
 from .decision_audit import audit_proposal, calculate_score, decision_gate, unverified_arabic_invoice_claims
 from .currency import normalize_currency, parse_amount
-from .ledger import GENESIS_HASH, build_ledger_record, verify_ledger_events
+from .ledger import (GENESIS_HASH, build_ledger_record, build_organization_ledger_record,
+                     verify_organization_ledger_events)
 from .graph_projection import build_case_graph
 from .observability import configure_logging, correlation_id_var, log_event
 from .dashboard import build_dashboard_metrics
@@ -99,6 +102,47 @@ SESSION_TTL_SECONDS = 8 * 60 * 60
 tenant_context: ContextVar[str] = ContextVar("tenant_id", default="demo")
 RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "120"))
 _request_times: dict[str, list[float]] = {}
+_rate_limit_cleanup_hour: int | None = None
+_rate_limit_cleanup_lock = threading.Lock()
+
+
+def request_is_rate_limited(client: str, minute_window: int | None = None) -> bool:
+    """Use a shared PostgreSQL bucket in production; local runs keep a process-local fallback."""
+    global _rate_limit_cleanup_hour
+    if APP_ENV not in {"prod", "production"}:
+        now = time.monotonic()
+        recent = [stamp for stamp in _request_times.get(client, []) if now - stamp < 60]
+        if len(recent) >= RATE_LIMIT_REQUESTS:
+            _request_times[client] = recent
+            return True
+        recent.append(now)
+        _request_times[client] = recent
+        return False
+
+    minute = minute_window if minute_window is not None else int(time.time() // 60)
+    client_key = hmac.new(APP_SECRET.encode(), client.encode(), hashlib.sha256).hexdigest()
+    insert = pg_insert(ApiRateLimitBucket).values(
+        client_key=client_key, minute_window=minute, request_count=1,
+        updated_at=datetime.now(timezone.utc),
+    )
+    bucket = ApiRateLimitBucket.__table__
+    statement = insert.on_conflict_do_update(
+        index_elements=[ApiRateLimitBucket.client_key],
+        set_={"minute_window": minute,
+              "request_count": case(
+                  (bucket.c.minute_window == minute, bucket.c.request_count + 1), else_=1),
+              "updated_at": datetime.now(timezone.utc)},
+    ).returning(ApiRateLimitBucket.request_count)
+    with SessionLocal() as db:
+        request_count = db.scalar(statement)
+        current_hour = minute // 60
+        if current_hour != _rate_limit_cleanup_hour:
+            with _rate_limit_cleanup_lock:
+                if current_hour != _rate_limit_cleanup_hour:
+                    db.execute(delete(ApiRateLimitBucket).where(
+                        ApiRateLimitBucket.minute_window < minute - 24 * 60))
+                    _rate_limit_cleanup_hour = current_hour
+    return int(request_count) > RATE_LIMIT_REQUESTS
 
 
 def load_users() -> dict[str, dict[str, str]]:
@@ -184,14 +228,14 @@ async def security_middleware(request, call_next):
     response = None
     client = request.client.host if request.client else "unknown"
     try:
-        now = time.monotonic()
-        recent = [stamp for stamp in _request_times.get(client, []) if now - stamp < 60]
         if request.url.path.startswith("/api/"):
-            if len(recent) >= RATE_LIMIT_REQUESTS:
-                response = JSONResponse({"detail": "Request limit exceeded; retry in a minute."}, status_code=429)
-            else:
-                recent.append(now)
-                _request_times[client] = recent
+            try:
+                if request_is_rate_limited(client):
+                    response = JSONResponse({"detail": "Request limit exceeded; retry in a minute."}, status_code=429)
+            except Exception as error:
+                log_event(logging.ERROR, "security.rate_limit_unavailable",
+                          error_class=type(error).__name__)
+                response = JSONResponse({"detail": "Request protection is unavailable."}, status_code=503)
         if response is None:
             is_public = request.url.path in {"/api/v1/auth/session"} or request.url.path in {"/health", "/docs", "/openapi.json", "/redoc"}
             if request.url.path.startswith("/api/v1/") and not is_public:
@@ -214,7 +258,7 @@ async def security_middleware(request, call_next):
                                   or (path == "/api/v1/sources" and request.method == "POST"))
                     submitter_read = (request.method == "GET" and (
                         path == "/api/v1/cases" or path.startswith("/api/v1/cases/")
-                        or path.startswith("/api/v1/decisions/")
+                        or path == "/api/v1/decisions" or path.startswith("/api/v1/decisions/")
                         or path.startswith("/api/v1/sources") or path == "/api/v1/dashboard/metrics"
                         or path == "/api/v1/auth/me"))
                     submitter_write = (request.method == "POST" and (
@@ -321,11 +365,13 @@ def register_source(body: SourceCreate):
     if not reference or not name:
         raise HTTPException(422, "Source reference and name must not be blank")
     with SessionLocal() as db:
+        organization_id = tenant_context.get()
         if db.get_bind().dialect.name == "postgresql":
             db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                       {"key": f"register-source:{reference}"})
-        organization_id = tenant_context.get()
-        if db.scalar(select(EvidenceSource).where(EvidenceSource.reference == reference)):
+                       {"key": f"register-source:{organization_id}:{reference}"})
+        if db.scalar(select(EvidenceSource).where(
+                EvidenceSource.organization_id == organization_id,
+                EvidenceSource.reference == reference)):
             raise HTTPException(409, "Source reference is already registered; choose another reference")
         source = EvidenceSource(id=str(uuid.uuid4()), organization_id=organization_id,
                                 reference=reference, display_name=name)
@@ -409,15 +455,26 @@ def ledger_add(kind: str, entity_id: str, payload: dict[str, Any], db: Session) 
     # Serialize appenders until the surrounding transaction commits or rolls back.
     if db.get_bind().dialect.name == "postgresql":
         db.execute(text("SELECT pg_advisory_xact_lock(74628319)"))
-    events = repositories.read_ledger(db)
-    prev = events[-1]["event_hash"] if events else GENESIS
-    sequence_no = len(events) + 1
+    global_head = repositories.ledger_head(db)
+    prev = global_head["event_hash"] if global_head else GENESIS
+    sequence_no = (global_head["sequence_no"] if global_head else 0) + 1
     ledger_record, digest = build_ledger_record(prev, sequence_no, kind, entity_id, payload)
+    organization_id = tenant_context.get()
+    organization_head = repositories.organization_ledger_head(db, organization_id)
+    organization_previous_hash = (organization_head["event_hash"]
+                                  if organization_head else GENESIS_HASH)
+    organization_sequence_no = (organization_head["sequence_no"] if organization_head else 0) + 1
+    _, organization_digest = build_organization_ledger_record(
+        organization_previous_hash, organization_sequence_no, organization_id,
+        kind, entity_id, ledger_record)
     event = {"sequence_no": sequence_no, "event_type": kind, "entity_id": entity_id,
              "payload": ledger_record, "previous_hash": prev, "event_hash": digest,
-             "organization_id": tenant_context.get()}
+             "organization_id": organization_id,
+             "organization_sequence_no": organization_sequence_no,
+             "organization_previous_hash": organization_previous_hash,
+             "organization_event_hash": organization_digest}
     repositories.append_ledger(db, event)
-    return digest
+    return organization_digest
 
 @app.get("/health")
 def health():
@@ -979,9 +1036,9 @@ def case_timeline(case_id: str):
     ledger_by_entity: dict[str, list[Any]] = {}
     for ledger_row in ledger_rows:
         ledger_by_entity.setdefault(ledger_row.entity_id, []).append(ledger_row)
-        add_event(f"ledger-{ledger_row.sequence_no}", ledger_row.created_at.isoformat(), "ledger",
+        add_event(f"ledger-{ledger_row.organization_sequence_no}", ledger_row.created_at.isoformat(), "ledger",
                   ledger_row.event_type.replace("_", " ").title(),
-                  f"Sequence {ledger_row.sequence_no} · {ledger_row.event_hash[:12]}", ledger_row.entity_id)
+                  f"Sequence {ledger_row.organization_sequence_no} · {ledger_row.organization_event_hash[:12]}", ledger_row.entity_id)
     for decision_row in decisions:
         report = decision_row.report_json
         timings = report.get("workflow_stage_timings_ms", [])
@@ -1017,6 +1074,32 @@ def decision(decision_id: str):
     with SessionLocal() as db: row = db.get(DecisionRow, decision_id)
     if row is None: raise HTTPException(404,"Decision not found")
     return row.report_json
+
+@app.get("/api/v1/decisions")
+def list_decisions(request: Request, decision: str | None = None, case_id: str | None = None,
+                   limit: int = 25, offset: int = 0):
+    if limit < 1 or limit > 100 or offset < 0:
+        raise HTTPException(422, "Limit must be between 1 and 100 and offset cannot be negative")
+    if decision is not None and decision not in {"APPROVE", "REJECT", "MANUAL_REVIEW"}:
+        raise HTTPException(422, "Decision filter must be APPROVE, REJECT, or MANUAL_REVIEW")
+    conditions = [CaseRow.organization_id == tenant_context.get(),
+                  ~select(ReplayRow.id).where(ReplayRow.result_decision_id == DecisionRow.id).exists()]
+    if request.state.actor["role"] == "submitter":
+        conditions.append(CaseRow.created_by == request.state.actor["user_id"])
+    if decision is not None:
+        conditions.append(DecisionRow.decision == decision)
+    if case_id is not None:
+        conditions.append(DecisionRow.case_id == case_id)
+    with SessionLocal() as db:
+        base = select(DecisionRow, CaseRow.title).join(CaseRow, CaseRow.id == DecisionRow.case_id).where(*conditions)
+        total = db.scalar(select(func.count()).select_from(DecisionRow).join(
+            CaseRow, CaseRow.id == DecisionRow.case_id).where(*conditions)) or 0
+        rows = db.execute(base.order_by(DecisionRow.created_at.desc(), DecisionRow.id.desc())
+                          .limit(limit).offset(offset)).all()
+    items = [{"decision_id": row.id, "case_id": row.case_id, "case_title": title,
+              "decision": row.decision, "trust_score": row.trust_score,
+              "created_at": row.created_at.isoformat()} for row, title in rows]
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 @app.get("/api/v1/decisions/{decision_id}/export")
 def export(decision_id: str): return decision(decision_id)
@@ -1301,8 +1384,9 @@ def get_replays(decision_id: str):
 
 @app.get("/api/v1/ledger/verify")
 def verify_ledger():
-    with SessionLocal() as db: events = repositories.read_ledger(db)
-    return verify_ledger_events(events)
+    with SessionLocal() as db:
+        events = repositories.read_organization_ledger(db, tenant_context.get())
+    return verify_organization_ledger_events(events)
 
 @app.get("/api/v1/ledger/events")
 def get_ledger_events(limit: int = 50, offset: int = 0):
@@ -1337,3 +1421,19 @@ def metrics(request: Request):
         outcome_data = [{"decision_id": row.decision_id, "verified_decision": row.verified_decision}
                         for row in outcomes]
     return build_dashboard_metrics(report_data, outcome_data, case_titles, verify_ledger())
+
+
+@app.get("/api/v1")
+def api_catalog():
+    endpoints = [{"method": "GET", "path": "/api/v1", "authentication": "public"}]
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if not path.startswith("/api/v1/"):
+            continue
+        for method in sorted(getattr(route, "methods", set()) or set()):
+            if method in {"HEAD", "OPTIONS"}:
+                continue
+            endpoints.append({"method": method, "path": path,
+                              "authentication": "public" if path == "/api/v1/auth/session" else "bearer"})
+    return {"name": app.title, "version": app.version, "authentication": "Bearer token from POST /api/v1/auth/session",
+            "endpoints": sorted(endpoints, key=lambda item: (item["path"], item["method"]))}

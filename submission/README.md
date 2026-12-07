@@ -18,10 +18,10 @@ TrustChain AI extracts source-linked facts from expense documents, compares them
 Accounts-payable reviewers, finance operations, expense administrators, and internal auditors who need to explain and reproduce a reimbursement decision.
 
 **Technologies used**  
-React, TypeScript, Vite, FastAPI, Python, LangGraph, PostgreSQL, pgvector, SQLAlchemy, Alembic, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`), PyMuPDF, Tesseract OCR, React Flow, Docker Compose, and Nginx. Groq Chat Completions and OpenAI Responses API are optional proposal providers; the default run uses the deterministic proposal path.
+React, TypeScript, Vite, FastAPI, Python, LangGraph, PostgreSQL, pgvector, SQLAlchemy, Alembic, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`), PyMuPDF, Tesseract OCR, React Flow, Docker Compose, and Nginx. Groq Chat Completions and OpenAI Responses API are optional proposal providers; provider routing automatically uses Groq or OpenAI when its key is configured, and retains the deterministic proposal path when no key is configured. The deterministic audit and final decision gate remain authoritative.
 
 **Project ID, registration ID, participant name, and submission links**  
-Fill these from the participant's official registration. Do not publish a private demo password, API key, or other secret in the submission form.
+Participant-specific IDs and identity must come from the official registration. The public source repository is [fahim0-3/TrustChain-AI](https://github.com/fahim0-3/TrustChain-AI). Add the participant's project ID, registration ID, name, accessible presentation link, and demo video after verifying each one. Do not publish a private demo password, API key, or other secret in the submission form.
 
 ## Published judging criteria
 
@@ -31,7 +31,7 @@ Fill these from the participant's official registration. Do not publish a privat
 | Innovation and originality | 20% | The proposal is independently audited against source claims; the final gate remains deterministic; verified feedback and evidence-linked attribution affect future issuer reliability; replay uses an immutable input snapshot; adversarial cases show prompt-injection resistance. |
 | Problem solving and impact | 20% | The workflow addresses explainability and reviewability for expense approvals. Impact claims are framed as intended value; no time-saved or real-world accuracy claim is made without field evidence. |
 | User experience | 15% | The responsive browser workspace supports guided synthetic scenarios, document intake, prioritized review actions, decision explanation, graph inspection, feedback, replay, and audit history. |
-| Scalability and feasibility | 10% | FastAPI, PostgreSQL/pgvector, migrations, S3-compatible storage, containerized deployment, readiness checks, and bounded extraction are implemented. The current single-operator access model is a disclosed limit. |
+| Scalability and feasibility | 10% | FastAPI, PostgreSQL/pgvector, migration parity, S3-compatible storage, readiness checks, bounded extraction, organization-scoped access, tenant-specific audit chains, and shared PostgreSQL production rate limits are implemented. Account and policy administration remain deployment-managed. |
 | Presentation and demonstration | 10% | The editable deck follows the official slide order. The timed walkthrough stays within the submission form's five-minute video limit. |
 
 The percentages above come from the [official rules](https://snh.hiringspectov.com/rules/). The deck order and AI checklist follow the [official PPT format](https://snh.hiringspectov.com/submission/format/).
@@ -68,4 +68,4 @@ Read [AI and data disclosure](AI_AND_DATA_DISCLOSURE.md) before submitting. It d
 - Record an original demo video of at most five minutes and confirm the link opens without access requests.
 - Fill in the participant's truthful project-origin, individual-work, and AI-assistance disclosure.
 - If enabling Groq or OpenAI, record the exact configured provider/model and actual token usage and request latency returned by the provider. Missing token-usage fields remain unknown; do not estimate them.
-- Keep synthetic benchmark claims scoped to the checked-in fixture set and identify the single-operator limitation during review.
+- Keep synthetic benchmark claims scoped to the checked-in fixture set. Obtain lawfully usable, human-labeled held-out invoice and outcome data before making real-world quality or impact claims.

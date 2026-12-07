@@ -13,5 +13,6 @@ jobs:
       - run: docker compose run --rm --no-deps backend python -m unittest discover -s tests -v
       - run: docker compose up -d postgres
       - run: docker compose run --rm backend alembic upgrade head
+      - run: docker compose run --rm backend alembic check
       - run: docker compose run --rm backend python -m unittest discover -s integration_tests -v
       - run: docker compose run --rm --no-deps backend python /app/evaluations/run.py

@@ -61,7 +61,7 @@ The evaluator gates accuracy, contradiction recall, extraction F1, and false-app
 
 ### Labeled multilingual PDF set (6 December 2026)
 
-The 36 local synthetic PDFs in `C:\Users\hp\Downloads\data\test` guided OCR and parser changes. The check covered seller, invoice number, issue date, and total plus currency (48 facts per language; 144 total). The table compares the original route with the revised route. Each fact is counted once per PDF by normalized field, value, and currency.
+The 36 local synthetic PDFs in a developer workstation folder guided OCR and parser changes; those documents and labels are not included in this repository, so another reviewer cannot independently reproduce these figures from the checked-in files. The check covered seller, invoice number, issue date, and total plus currency (48 facts per language; 144 total). The table compares the original route with the revised route. Each fact is counted once per PDF by normalized field, value, and currency.
 
 | Language | Original F1 / exact | Revised F1 / exact | Revised TP / FP / FN |
 |---|---:|---:|---:|
@@ -73,7 +73,7 @@ Across these 36 development PDFs the revised scorer found 130 true positives, 1 
 
 ### Synthetic development split (now used for tuning)
 
-The first post-change run covered 18 PDFs in `C:\Users\hp\Downloads\data\dev` (six per language). At that time it had not guided changes. The Arabic result was 0.4444 F1 and 0/6 exact; French was 0.8936 F1 and 3/6 exact. We then used its OCR output to diagnose and fix French header recognition, so this split is now development data and those initial figures are historical only, not held-out performance.
+The first post-change run covered 18 local PDFs (six per language). The files and labels are not included in this repository. At the time of that run the set had not guided changes. The Arabic result was 0.4444 F1 and 0/6 exact; French was 0.8936 F1 and 3/6 exact. We then used its OCR output to diagnose and fix French header recognition, so this split is now development data and those initial figures are historical only, not held-out performance.
 
 | Language | Exact files | Precision | Recall | F1 | TP / FP / FN |
 |---|---:|---:|---:|---:|---:|

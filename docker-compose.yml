@@ -11,6 +11,7 @@ services:
       APP_USERS_JSON: ${APP_USERS_JSON:-}
       APP_SECRET: ${APP_SECRET:-local-only-change-this-secret-before-deployment}
       RATE_LIMIT_REQUESTS_PER_MINUTE: ${RATE_LIMIT_REQUESTS_PER_MINUTE:-120}
+      FORWARDED_ALLOW_IPS: ${FRONTEND_PROXY_IP:-172.29.0.10}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-10}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       OBJECT_STORAGE_BACKEND: ${OBJECT_STORAGE_BACKEND:-local}
@@ -20,7 +21,7 @@ services:
       OBJECT_STORAGE_SECRET_KEY: ${OBJECT_STORAGE_SECRET_KEY:-trustchain-dev-only}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
       EMBEDDINGS_ENABLED: ${EMBEDDINGS_ENABLED:-true}
-      LLM_PRIMARY_PROVIDER: ${LLM_PRIMARY_PROVIDER:-none}
+      LLM_PRIMARY_PROVIDER: ${LLM_PRIMARY_PROVIDER:-auto}
       LLM_API_BASE_URL: ${LLM_API_BASE_URL:-https://api.openai.com/v1}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
@@ -36,6 +37,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+    networks: [trustchain]
   frontend:
     build:
       context: ./frontend
@@ -43,10 +45,14 @@ services:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
     environment:
       API_ORIGIN: ${VITE_API_BASE_URL:-}
-      NGINX_ENVSUBST_FILTER: ^API_ORIGIN$
+      TRUSTED_PROXY_CIDR: ${TRUSTED_PROXY_CIDR:-127.0.0.1/32}
+      NGINX_ENVSUBST_FILTER: ^(API_ORIGIN|TRUSTED_PROXY_CIDR)$
     ports: ["127.0.0.1:5173:80"]
     depends_on:
       backend: { condition: service_healthy }
+    networks:
+      trustchain:
+        ipv4_address: ${FRONTEND_PROXY_IP:-172.29.0.10}
   postgres:
     image: pgvector/pgvector:pg16
     environment:
@@ -59,6 +65,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    networks: [trustchain]
   minio:
     image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
     command: server /data --console-address ":9001"
@@ -71,6 +78,12 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    networks: [trustchain]
+networks:
+  trustchain:
+    ipam:
+      config:
+        - subnet: ${DOCKER_SUBNET:-172.29.0.0/24}
 volumes:
   postgres_data:
   uploads:

@@ -4,6 +4,9 @@
 flowchart LR
   U[Reviewer] --> UI[React + TypeScript workspace]
   UI --> API[FastAPI authenticated API]
+  API --> AUTH[Role and organization authorization]
+  AUTH --> RATE[Shared PostgreSQL production rate limit]
+  API --> LEDGER[Per-organization hash-linked audit ledger]
   API --> ING[Document intake and extraction]
   ING -->|PDF text| PDF[PyMuPDF]
   ING -->|scanned pages and images| OCR[Tesseract OCR]
@@ -19,7 +22,7 @@ flowchart LR
   AUD --> GATE[Deterministic final gate]
   GATE --> OUT[Decision report + evidence graph]
   OUT --> PG
-  OUT --> LEDGER[Hash-linked audit ledger]
+  OUT --> LEDGER
   REVIEW --> CLAIMREVIEW[Source-linked claim verification]
   CLAIMREVIEW -->|new immutable snapshot| WF
   CLAIMREVIEW --> LEDGER
@@ -35,4 +38,4 @@ The stored report captures the final and proposed decisions, cited evidence, pol
 
 ## Trust boundary
 
-Uploaded text is untrusted evidence. The optional model receives normalized claims and deterministic findings, not raw document text. Model output must satisfy a strict schema and cite evidence from the case. The independent auditor and deterministic final gate remain in control. Production deployment still needs per-user identity, authorization, and case isolation before serving multiple users.
+Uploaded text is untrusted evidence. When configured, the optional model receives normalized claims and deterministic findings, not raw document text. Model output must satisfy a strict schema and cite evidence from the case. The independent auditor and deterministic final gate remain in control. Configured accounts have submitter, reviewer, or admin roles and belong to an organization; submitters are limited to their own cases and reviewers/admins to their organization. Production request limits are stored in PostgreSQL and shared across workers. Uvicorn accepts forwarded client addresses only from the fixed frontend proxy on the Compose network. Account lifecycle and tenant-specific policy administration are deployment-managed.

@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, JSON, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, JSON, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from pgvector.sqlalchemy import Vector
@@ -80,10 +80,16 @@ class LedgerEvent(Base):
     payload_canonical_json: Mapped[str] = mapped_column(Text)
     previous_hash: Mapped[str] = mapped_column(String(64))
     event_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    organization_sequence_no: Mapped[int] = mapped_column(Integer)
+    organization_previous_hash: Mapped[str] = mapped_column(String(64))
+    organization_event_hash: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    __table_args__ = (UniqueConstraint("organization_id", "organization_sequence_no",
+                                       name="uq_ledger_org_sequence"),)
 
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
+    __table_args__ = (Index("ix_document_chunks_lexical_tsv", "lexical_tsv", postgresql_using="gin"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     document_id: Mapped[str] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
     page_number: Mapped[int] = mapped_column(Integer)
@@ -105,6 +111,8 @@ class Entity(Base):
 
 class EvidenceRelation(Base):
     __tablename__ = "evidence_relations"
+    __table_args__ = (UniqueConstraint("case_id", "source_id", "target_id", "relation_type",
+                                       name="uq_evidence_relation"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     case_id: Mapped[str] = mapped_column(ForeignKey("cases.id", ondelete="CASCADE"), index=True)
     source_id: Mapped[str] = mapped_column(String(36), index=True)
@@ -169,9 +177,11 @@ class Attribution(Base):
 
 class EvidenceSource(Base):
     __tablename__ = "evidence_sources"
+    __table_args__ = (UniqueConstraint("organization_id", "reference",
+                                       name="uq_evidence_source_org_reference"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     organization_id: Mapped[str] = mapped_column(String(80), default="demo", index=True)
-    reference: Mapped[str] = mapped_column(String(160), unique=True)
+    reference: Mapped[str] = mapped_column(String(160))
     display_name: Mapped[str] = mapped_column(String(160))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
@@ -199,3 +209,11 @@ class Replay(Base):
     result_decision_id: Mapped[str | None] = mapped_column(ForeignKey("decisions.id"), nullable=True)
     change_detected: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class ApiRateLimitBucket(Base):
+    __tablename__ = "api_rate_limit_buckets"
+    client_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    minute_window: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)

@@ -2,74 +2,73 @@
 
 Reference: [SNH'26 AI track](https://snh.hiringspectov.com/tracks/ai/), especially challenge SNH-AI-05, “TrustChain AI: Self-Auditing AI Decision Engine.”
 
-## Scope
+## Scope and scoring
 
-The reference page lists five separate AI challenges. This repository is the TrustChain AI project, so the applicable product target is challenge 05. Challenges 01–04, hackathon registration, and project submission are reference-site content, not workflows for this decision-review application.
+The reference page lists five separate AI challenges. This repository targets challenge 05; challenges 01–04 and hackathon registration/submission are not product workflows. The official rules weight technical implementation 25%, innovation 20%, problem impact 20%, user experience 15%, scalability 10%, and presentation/demo 10%.
 
-“Present” below means the code contains a corresponding implementation. It does not mean the complete runtime path has passed verification. Status changes to “Verified” only after exercising the relevant behavior through the running application or its API/database path.
+“Verified” below means a relevant browser/API/database path or focused automated test passed. It does not mean independently validated production quality. Synthetic test results do not establish real-world model or extraction performance.
 
-## Challenge requirements
+## Challenge and product requirements
 
-| Requirement from the reference | Existing implementation | Status |
+| Requirement | Implementation and evidence | Status |
 | --- | --- | --- |
-| Identify evidence used by each decision | Proposal/report includes evidence IDs; uploaded invoice was linked to its document, parsed claims, report, and graph | Verified in live browser workflow |
-| Track source provenance | Registered issuer, document hash, extraction spans, source relations, and graph projection | Verified in live browser workflow and ledger |
-| Detect conflicting evidence | Deterministic contradiction engine and persisted findings | Verified by PostgreSQL lifecycle tests covering conflicting evidence |
-| Estimate confidence and uncertainty | Heuristic trust score, score components, audit verdict, missing-evidence findings; UI labels the score as non-probabilistic | Verified in live report and automated workflow tests |
-| Identify missing information | Policy checks and report expose missing evidence and fail closed to review | Verified by lifecycle and policy tests |
-| Produce a machine-readable trace | Persisted report, JSON export endpoint, workflow stages, ledger events | Verified by authenticated browser download of the JSON report and ledger view |
-| Let a reviewer validate extracted claims against their sources | Claim cards show retained source excerpts; authenticated review status and note are written to the ledger; reanalysis saves a new decision snapshot without editing the earlier report | Verified in browser and PostgreSQL lifecycle tests: three source claims reviewed, 83.0 to 98.0 heuristic score, prior snapshot unchanged; rejected required claim forced MANUAL_REVIEW |
-| Compare predictions with verified outcomes | Feedback endpoint records reviewer-confirmed decision and match result | Verified live: recorded a REJECT outcome against an APPROVE decision |
-| Update confidence for future decisions | Grounded high-confidence attribution updates registered-source reliability used by later scoring | Verified by lifecycle test transferring source reliability across cases; live attribution returned an update confirmation |
-| Decision engine | Bounded workflow, deterministic policy and contradiction checks, independent audit, final gate | Verified by live invoice analysis and PostgreSQL lifecycle tests |
-| Evidence graph | Case graph endpoint and interactive React Flow explorer | Verified live with evidence, claims, policies, decision, audit, outcome, attribution, and replay relations |
-| Audit trail | Timeline plus append-only hash-linked ledger and verification endpoint | Verified live with the fifteen-event chain reported as intact |
-| Outcome feedback | Reviewer workflow and persisted feedback API | Verified live; outcome appeared in dashboard, graph, and ledger |
-| Error attribution | Evidence-linked attribution; source reliability updates require verified feedback and confidence ≥ 0.8 | Verified live at 85% confidence; attribution appeared in graph and ledger and updated source reliability |
+| Identify evidence used by each decision | Reports retain evidence IDs; uploaded documents, extracted claims, policy checks, audits, and decisions are linked in the evidence graph. | Verified in live browser workflow and PostgreSQL lifecycle tests |
+| Track source provenance | Issuer registration, document hash, extraction spans, source relations, and ledger events retain provenance. | Verified in live browser workflow |
+| Detect conflicting evidence | Deterministic contradiction checks persist findings and gate unsafe approvals. | Verified by PostgreSQL lifecycle tests |
+| Estimate confidence and uncertainty | Transparent heuristic score, score components, missing-evidence findings, audit verdict, and non-probabilistic UI label. | Verified in live report and automated workflows; calibration remains unmeasured |
+| Identify missing information | Policy checks expose missing evidence and fail closed to review. | Verified by lifecycle and policy tests |
+| Produce a machine-readable trace | Persisted report, JSON export, workflow stages, and append-only hash-linked ledger. | Verified in authenticated browser workflow and API tests |
+| Discover and browse decisions | A public API catalog lists workspace endpoints; authenticated case and decision lists support pagination and decision/case filters, with organization and submitter ownership scope. | Verified in PostgreSQL integration tests |
+| Validate claims against their sources | Reviewers confirm or flag source excerpts; notes enter the ledger; reanalysis creates a new decision snapshot and preserves the prior report. | Verified in browser and PostgreSQL lifecycle tests |
+| Compare predictions with verified outcomes | Reviewer feedback is persisted and linked to the decision. | Verified in browser workflow and database tests |
+| Update future source reliability | High-confidence evidence-linked source attribution adjusts registered-source reliability for later decisions. | Verified in lifecycle tests and prior live demo |
+| Decision engine | Bounded workflow, policy and contradiction checks, independent audit, and deterministic final decision gate; optional hosted proposal provider is selected automatically when configured. | Verified in live and automated workflows; live provider call not verified |
+| Evidence graph | Case graph endpoint and interactive React Flow explorer. | Verified in browser workflow |
+| Audit trail | Timeline and per-organization hash-linked ledger with verification endpoint. Tenant chains prevent one organization's activity from affecting another's visible count or integrity check. | Verified in new PostgreSQL integration tests |
+| Error attribution and replay | Evidence-linked attribution, reliability update, and replay from an immutable decision snapshot. | Verified in browser and lifecycle workflows |
 
-## Cross-cutting project requirements
+## Cross-cutting checklist
 
-| Requirement | Finding / action | Status |
+| Requirement | Current finding | Status |
 | --- | --- | --- |
-| Authentication and protected API access | Signed bearer session, public sign-in, protected API routes; production startup rejects placeholder application/database credentials | Verified live sign-in and protected workflow; 401 behavior covered by tests |
-| Input validation and upload limits | Pydantic contracts, content signatures, parser limits, and configured MAX_UPLOAD_MB | Verified by 413/415/422 and upload-limit tests; live plain-text, text-PDF, PNG OCR, and image-only PDF OCR uploads succeeded |
-| Database persistence and rollback | PostgreSQL/pgvector, migrations, transaction scopes, lifecycle tests | Verified against running PostgreSQL; five lifecycle tests passed; schema is at migration head 0004 |
-| Storage readiness and configuration | Health reports the configured backend and checks storage availability | Verified live local-storage upload and readiness; S3-compatible put/get/check passed and the temporary test object was removed; failure path returns 503 in tests |
-| Frontend/backend connectivity | Same-origin API and health paths, Vite development proxy, optional VITE_API_BASE_URL | Verified by live browser create, text/PDF/OCR uploads, analysis, feedback, attribution, replay, export, and ledger requests |
-| Clear API failures and session expiry | Backend error details are surfaced; a 401 clears the browser session and returns to sign-in | Protected API failure verified in tests; expiry handler implemented but not forced in the browser run |
-| Export works for authenticated reviewers | Authenticated JSON download action | Verified live; downloaded the audit report while signed in |
-| Responsive layouts and interactive controls | Responsive CSS, decision history, graph, feedback, replay, attribution, and ledger controls | Verified live workflows and no horizontal overflow at 320, 390, 768, and 1440 CSS px |
-| Production boundary | One shared workspace password; no user accounts, roles, or per-user case authorization; production secrets and deployment controls are documented | Suitable for a controlled single-operator deployment after deployment configuration; not verified or suitable as a public multi-tenant service |
+| Authentication and protected API access | Signed bearer sessions; configured submitter/reviewer/admin roles; organization and submitter ownership checks; startup rejects placeholder production credentials. | Covered by unit, integration, and prior live browser checks |
+| Input validation and upload limits | Pydantic validation, content-signature checks, parser limits, and configured upload limits. | Covered by tests for invalid payloads, content types, and upload limits |
+| Database persistence and migration parity | PostgreSQL/pgvector; Alembic chain through 0009; model metadata and migrations agree, including lexical GIN index, evidence-relation uniqueness, and organization-scoped issuer references. | PostgreSQL migration and `alembic check` passed |
+| Tenant isolation | Cases, review queues, dashboard metrics, sources, and ledger reads are scoped by organization; tenant ledger sequence/hash are independent. | New PostgreSQL integration tests passed |
+| Tenant source identity | Issuer references are unique inside each organization, allowing different organizations to register the same external supplier reference. | PostgreSQL migration and integration test passed |
+| Shared production request limits | Production requests use atomic PostgreSQL per-client/minute buckets; local development retains an in-memory limiter. Database errors fail closed with 503. | PostgreSQL integration tests passed for shared counters, minute rollover, and database failure behavior |
+| Forwarded client IP trust | Uvicorn trusts forwarded addresses only from the frontend's fixed address on a dedicated Compose subnet; Nginx overwrites the forwarding header. | Compose configuration parsed; container runtime unavailable for live network validation |
+| Storage and configuration | Local storage supports development; S3-compatible integration and readiness are available. Required production secrets are validated. | Prior live storage checks and automated failure tests passed; deployment-specific credentials remain unverified |
+| Frontend/backend connectivity | Same-origin API and health paths, Vite development proxy, and optional API base URL. | Prior end-to-end browser/API workflow passed |
+| Error and loading behavior | API details are surfaced, session expiry clears browser auth, and UI exposes loading/empty/error/success states. | Covered by UI implementation and prior browser workflow; forced session-expiry browser test remains outstanding |
+| Responsive UX | Responsive workspace, graph, dialogs, forms, review controls, and ledger. | Previously checked at 320, 390, 768, and 1440 CSS px; current build typecheck/build pass |
+| Production boundary | User/role/organization configuration is deployment-managed; no account administration screen and no tenant-specific policy editor. | Disclosed limitation; configuration and policy administration need deployment/operator setup |
 
-## Verification log
+## Verification record
 
 | Check | Result |
 | --- | --- |
-| Reference page inspected | Complete |
-| Compose configuration parsed | Passed |
-| Backend unit tests | Passed: 58 |
-| Database lifecycle tests | Passed: 7 against PostgreSQL, including source review, reanalysis, immutable prior report, and rejected-claim gate |
-| Frontend TypeScript check | Passed |
-| Frontend production build | Passed in Docker using Vite and Nginx; frontend bundle built successfully |
-| Running browser workflow | Passed: sample upload, source excerpt review, new 98.0 decision, preserved earlier decision, authenticated export, and ledger integrity; previous text/PDF/OCR, feedback, attribution, and replay workflows remain covered by earlier browser and lifecycle checks |
-| Responsive desktop/tablet/mobile review | Passed: 320, 390, 768, and 1440 CSS px; no horizontal overflow. New source-review grid verified at 320 and 390 px |
-| Browser console | No errors during the live review flow |
-| Authenticated end-to-end smoke path | Passed: 2.2 seconds in one local run including sign-in, upload, analysis, three synthetic claim reviews, reanalysis, graph, timeline, export, and ledger verification; not a performance benchmark |
-| S3-compatible storage | Passed: real S3-compatible put/get/readiness check; temporary object removed |
-| Runtime and migration | Backend, PostgreSQL, local storage, and MinIO healthy; Alembic at 0004 head; ledger intact at 15 events |
-| Diff whitespace check | Passed |
+| Reference requirements inspected | Complete for applicable SNH-AI-05 product scope |
+| Backend unit tests | 116 passed |
+| PostgreSQL lifecycle/integration tests | 17 passed, including tenant ledger isolation, decision-list ownership, tenant-scoped issuer references, shared rate-limit rollover, and fail-closed behavior when limiter storage is unavailable |
+| Alembic migrations | Upgraded through 0009; `alembic check` reported no new operations |
+| Frontend TypeScript check and production build | Passed |
+| Deterministic evaluator | 100/100 expected labels on the generated synthetic fixture set; this is not independent accuracy evidence |
+| Compose configuration | `docker compose config --quiet` passed with the dedicated network and exact proxy IP |
+| Docker runtime | Not run: Docker daemon/socket unavailable in this environment |
+| Live provider | Not verified: no hosted provider key configured; deterministic fallback remains available |
+| Latest browser run after tenant-ledger/rate-limit changes | Passed: signed in, uploaded and analyzed a synthetic invoice through the live UI/API, verified three extracted claims, created a second APPROVE decision at 98 while preserving the earlier MANUAL_REVIEW snapshot, and checked all 17 tenant ledger events as VERIFIED |
+| Real invoice, retrieval, grounding, and calibration metrics | Not established; independently labeled evidence is required |
+| Participant registration, public demo video, and presentation link | Participant-supplied submission fields remain outstanding |
 
-## SNH'26 judging readiness
+## Remaining score deductions that require external evidence
 
-The official rules weight technical implementation 25%, innovation and originality 20%, problem solving and impact 20%, user experience 15%, scalability and feasibility 10%, and presentation and demonstration 10%. The repository maps evidence to each published criterion in `submission/README.md` and the editable deck follows the official PPT section order.
+The code and reproducibility issues identified in the prior audit have been addressed: production provider auto-routing is enabled when a key exists, per-organization ledger reads no longer expose a global count, migration drift is fixed, and production rate limiting is shared across workers through PostgreSQL. These changes improve the repository evidence; they do not justify claiming a guaranteed judge score.
 
-| Submission requirement | Evidence | Status |
-| --- | --- | --- |
-| Challenge fit and required AI outputs | Decision engine, evidence graph, confidence mechanism, audit trail, outcome feedback, and error attribution are mapped to live features in this audit | Verified |
-| Technical and UX demonstration | Browser workflow and authenticated API path; one-click synthetic fixture uses real upload and analysis endpoints | Verified after build and live smoke run |
-| Reproducible technical evidence | Versioned 100-case synthetic evaluator and explicit scope/limitations | Verified: 100/100 expected labels; fixture-only result |
-| Presentation and demo | Editable deck and timed walkthrough packaged under `submission/` | Prepared; deck layout and package validation passed |
-| Participant identity and official registration fields | Registration ID, project ID, name, and submission links | Must be filled by participant |
-| Originality and AI-assistance declaration | Disclosure template records Codex assistance and identifies participant provenance details to complete | Prepared; participant must confirm truthful project history |
-| External submission | Presentation/PDF Drive link, public source URL, and demo video under five minutes | Not submitted from this repository |
+The remaining items cannot be truthfully filled with generated claims:
 
+1. **Impact and model-quality evidence:** the existing 73-file OCR evaluation reported 0.1371 micro F1 and 0/73 exact invoices; that is a real gap for scanned-document use. Rework and re-evaluate OCR against a fresh, human-labeled set that can be lawfully used. Also measure false approvals, retrieval, answer grounding, confidence calibration, and hosted-provider behavior separately. Existing perfect decision scores come from generated synthetic fixtures and are not real-world evidence.
+2. **Presentation evidence:** record the actual demo, verify the link is accessible, and add participant-provided registration/project details and presentation link. The source repository can be linked, but private/user-specific fields must come from the participant.
+3. **Deployment validation:** run the Docker stack and live provider configuration in the target deployment environment; the local environment used for this audit has no Docker daemon or live provider secret.
+
+The [submission pack](../submission/README.md) records the evidence, runbook, and fields still needed. The official event rules should be checked for any post-deadline update notice before relying on submission changes.

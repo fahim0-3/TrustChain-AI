@@ -104,7 +104,10 @@ def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, An
                           contradictions: list[dict[str, Any]], missing_evidence: list[str],
                           fallback: dict[str, Any]) -> dict[str, Any]:
     """Request an optional proposal; fall back without changing hard policy decisions."""
-    provider = os.getenv("LLM_PRIMARY_PROVIDER", "none").strip().lower()
+    provider = os.getenv("LLM_PRIMARY_PROVIDER", "auto").strip().lower()
+    if provider == "auto":
+        provider = ("groq" if os.getenv("GROQ_API_KEY", "").strip() else
+                    "openai" if os.getenv("OPENAI_API_KEY", "").strip() else "none")
     base = {**fallback, "provider_id": "deterministic", "model_id": "none"}
     if provider in {"", "none", "deterministic"}:
         return {**base, "provider_fallback_reason": "provider_not_configured"}
@@ -124,6 +127,8 @@ def propose_with_provider(case: dict[str, Any], policy_checks: list[dict[str, An
 
     api_key = os.getenv("GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY", "").strip()
     model = os.getenv("LLM_MODEL", "").strip()
+    if not model and provider == "groq":
+        model = "openai/gpt-oss-20b"
     if not api_key or not model:
         return {**base, "provider_fallback_reason": "provider_configuration_incomplete"}
 

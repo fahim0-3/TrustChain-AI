@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 from app.database import engine
-from app.main import app, issue_session
+from app.main import app, issue_session, request_is_rate_limited
 
 
 class DecisionLifecycleTests(unittest.TestCase):
@@ -108,6 +108,78 @@ class DecisionLifecycleTests(unittest.TestCase):
         self.assertEqual([item["case_id"] for item in listed.json()["items"]], [first.json()["id"]])
         self.assertNotIn(first.json()["id"],
                          [item["case_id"] for item in self.request("GET", "/cases")["items"]])
+
+    def test_decision_list_and_public_api_catalog(self):
+        users = (
+            ("decisions-a1", "submitter", "decisions-org-a"),
+            ("decisions-a2", "submitter", "decisions-org-a"),
+            ("decisions-b", "admin", "decisions-org-b"),
+        )
+        actor_headers = {username: {"Authorization": f"Bearer {issue_session(username, role, org)}"}
+                         for username, role, org in users}
+        created = {}
+        for username, _role, _org in users:
+            case = self.client.post("/api/v1/cases", headers=actor_headers[username],
+                                    json={"title": username})
+            self.assertEqual(case.status_code, 200, case.text)
+            report = self.client.post(f"/api/v1/cases/{case.json()['id']}/analyze",
+                                      headers=actor_headers[username])
+            self.assertEqual(report.status_code, 200, report.text)
+            created[username] = report.json()["decision_id"]
+
+        listed = self.client.get("/api/v1/decisions?limit=10", headers=actor_headers["decisions-a1"])
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual(listed.json()["total"], 1)
+        self.assertEqual([item["decision_id"] for item in listed.json()["items"]],
+                         [created["decisions-a1"]])
+        filtered = self.client.get(f"/api/v1/decisions?case_id=missing&limit=1",
+                                   headers=actor_headers["decisions-b"])
+        self.assertEqual(filtered.status_code, 200, filtered.text)
+        self.assertEqual(filtered.json()["total"], 0)
+
+        catalog = self.client.get("/api/v1")
+        self.assertEqual(catalog.status_code, 200, catalog.text)
+        self.assertIn({"method": "GET", "path": "/api/v1", "authentication": "public"},
+                      catalog.json()["endpoints"])
+        self.assertIn({"method": "GET", "path": "/api/v1/decisions",
+                       "authentication": "bearer"}, catalog.json()["endpoints"])
+
+    def test_dashboard_and_ledger_integrity_are_scoped_to_tenant(self):
+        tenant_counts = []
+        tenant_ledger_events = []
+        for organization_id, username in (("ledger-org-a", "ledger-a"), ("ledger-org-b", "ledger-b")):
+            headers = {"Authorization": f"Bearer {issue_session(username, 'admin', organization_id)}"}
+            created = self.client.post("/api/v1/cases", headers=headers, json={"title": organization_id})
+            self.assertEqual(created.status_code, 200, created.text)
+            metrics = self.client.get("/api/v1/dashboard/metrics", headers=headers)
+            self.assertEqual(metrics.status_code, 200, metrics.text)
+            tenant_counts.append(metrics.json()["ledger"]["checked_events"])
+            verify = self.client.get("/api/v1/ledger/verify", headers=headers)
+            self.assertEqual(verify.status_code, 200, verify.text)
+            self.assertEqual(verify.json(), {"valid": True, "checked_events": 1, "first_invalid": None})
+            events = self.client.get("/api/v1/ledger/events", headers=headers)
+            self.assertEqual(events.status_code, 200, events.text)
+            tenant_ledger_events.append(events.json()["events"])
+        self.assertEqual(tenant_counts, [1, 1])
+        self.assertEqual([events[0]["sequence_no"] for events in tenant_ledger_events], [1, 1])
+        self.assertEqual([events[0]["previous_hash"] for events in tenant_ledger_events],
+                         ["0" * 64, "0" * 64])
+        self.assertNotEqual(tenant_ledger_events[0][0]["event_hash"],
+                            tenant_ledger_events[1][0]["event_hash"])
+
+    def test_production_rate_limit_is_shared_and_resets_each_minute(self):
+        with patch("app.main.APP_ENV", "production"), patch("app.main.RATE_LIMIT_REQUESTS", 1), \
+             patch("app.main._rate_limit_cleanup_hour", None):
+            self.assertFalse(request_is_rate_limited("test-client", minute_window=120))
+            self.assertTrue(request_is_rate_limited("test-client", minute_window=120))
+            self.assertFalse(request_is_rate_limited("test-client", minute_window=121))
+
+    def test_production_rate_limit_fails_closed_if_database_is_unavailable(self):
+        with patch("app.main.APP_ENV", "production"), \
+             patch("app.main.SessionLocal", side_effect=RuntimeError("rate-limit database unavailable")):
+            response = self.client.get("/api/v1/cases", headers=self.headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"detail": "Request protection is unavailable."})
 
     def test_attributed_failure_lowers_confidence_in_later_case_from_same_issuer(self):
         issuer = self.source()
@@ -288,6 +360,22 @@ class DecisionLifecycleTests(unittest.TestCase):
         invalid = self.client.post(f"/api/v1/cases/{case['id']}/structured-evidence", headers=self.headers,
                                    json={"facts": {"vendor": "Example"}, "source_id": "does-not-exist"})
         self.assertEqual(invalid.status_code, 422)
+
+    def test_source_references_are_unique_within_each_organization(self):
+        organization_headers = {
+            org: {"Authorization": f"Bearer {issue_session(f'admin-{org}', 'admin', org)}"}
+            for org in ("issuer-org-a", "issuer-org-b")
+        }
+        for organization_id, headers in organization_headers.items():
+            response = self.client.post("/api/v1/sources", headers=headers,
+                                        json={"reference": "shared-vendor-ref", "display_name": organization_id})
+            self.assertEqual(response.status_code, 200, response.text)
+            listed = self.client.get("/api/v1/sources", headers=headers)
+            self.assertEqual(listed.status_code, 200, listed.text)
+            self.assertEqual([item["display_name"] for item in listed.json()], [organization_id])
+        duplicate = self.client.post("/api/v1/sources", headers=organization_headers["issuer-org-a"],
+                                     json={"reference": "SHARED-VENDOR-REF", "display_name": "Duplicate"})
+        self.assertEqual(duplicate.status_code, 409)
 
     def test_replay_uses_original_evidence_and_confidence_despite_later_changes(self):
         case_id, evidence, original = self.invoice(self.source())
