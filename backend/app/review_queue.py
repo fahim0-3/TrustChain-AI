@@ -42,7 +42,7 @@ def calculate_review_priority(decision: str, trust_score: float,
         threshold = 80.0
     if trust_score < threshold:
         score += min(15, math.ceil((threshold - trust_score) / 3))
-        reasons.append(f"Trust score {trust_score:g}% is below the {threshold:g}% approval threshold.")
+        reasons.append(f"Trust score {trust_score:g} / 100 is below the {threshold:g} / 100 approval threshold.")
 
     pending_documents = [item for item in report.get("documents", [])
                          if isinstance(item, dict) and item.get("extraction_status") != "complete"]

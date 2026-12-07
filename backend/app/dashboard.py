@@ -44,7 +44,7 @@ def build_dashboard_metrics(reports: list[dict[str, Any]], outcomes: list[dict[s
     calibration = {"sample_count": sample_count, "minimum_sample_count": 20,
                    "status": "measured" if sample_count >= 20 else "insufficient_data",
                    "bins": calibration_bins,
-                   "interpretation": "The score is a heuristic; these diagnostics do not make it a calibrated probability."}
+                   "interpretation": "Diagnostics use recorded reviewer outcomes, which may include synthetic exercises. The score is a heuristic; reaching 20 outcomes does not establish calibrated probabilities or real-world accuracy."}
     if sample_count >= 20:
         calibration["brier_score"] = round(sum((score - correct) ** 2 for score, correct in scored_outcomes) / sample_count, 4)
         calibration["expected_calibration_error"] = round(sum(

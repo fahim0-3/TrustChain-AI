@@ -49,15 +49,15 @@ The reference page lists five separate AI challenges. This repository targets ch
 | Check | Result |
 | --- | --- |
 | Reference requirements inspected | Complete for applicable SNH-AI-05 product scope |
-| Backend unit tests | 116 passed |
-| PostgreSQL lifecycle/integration tests | 17 passed, including tenant ledger isolation, decision-list ownership, tenant-scoped issuer references, shared rate-limit rollover, and fail-closed behavior when limiter storage is unavailable |
+| Backend unit tests | 120 passed, including synthetic provider preflight, default Groq routing, timeout fallback, and no-network fixture failure |
+| PostgreSQL lifecycle/integration tests | 21 passed, including current/legacy issuer history and crediting only newly rewarded sources, including tenant ledger isolation, decision-list ownership, tenant-scoped issuer references, shared rate-limit rollover, and fail-closed behavior when limiter storage is unavailable |
 | Alembic migrations | Upgraded through 0009; `alembic check` reported no new operations |
-| Frontend TypeScript check and production build | Passed |
+| Frontend pure behavior tests, TypeScript check and production build | 6 behavior tests passed; typecheck/build passed |
 | Deterministic evaluator | 100/100 expected labels on the generated synthetic fixture set; this is not independent accuracy evidence |
 | Compose configuration | `docker compose config --quiet` passed with the dedicated network and exact proxy IP |
 | Docker runtime | Not run: Docker daemon/socket unavailable in this environment |
 | Live provider | Not verified: no hosted provider key configured; deterministic fallback remains available |
-| Latest browser run after tenant-ledger/rate-limit changes | Passed: signed in, uploaded and analyzed a synthetic invoice through the live UI/API, verified three extracted claims, created a second APPROVE decision at 98 while preserving the earlier MANUAL_REVIEW snapshot, and checked all 17 tenant ledger events as VERIFIED |
+| Latest browser run | Passed: admin sign-in, real UI intake, three source confirmations, new APPROVE at 98/100 with earlier MANUAL_REVIEW at 77/100 preserved; issuer attribution history visible and all 51 tenant events VERIFIED at that observation; no console errors |
 | Real invoice, retrieval, grounding, and calibration metrics | Not established; independently labeled evidence is required |
 | Participant registration, public demo video, and presentation link | Participant-supplied submission fields remain outstanding |
 
@@ -72,3 +72,28 @@ The remaining items cannot be truthfully filled with generated claims:
 3. **Deployment validation:** run the Docker stack and live provider configuration in the target deployment environment; the local environment used for this audit has no Docker daemon or live provider secret.
 
 The [submission pack](../submission/README.md) records the evidence, runbook, and fields still needed. The official event rules should be checked for any post-deadline update notice before relying on submission changes.
+
+## Focused hackathon sprint checklist
+
+| Priority | Implemented | Tested and verified |
+| --- | --- | --- |
+| Repair issuer learning history | Versioned ledger payload decoding, normalized source key matching, legacy compatibility, and precise newly credited sources | PostgreSQL tests cover decrease, increase, mixed old/new credits, and legacy payloads; browser shows the actual attribution |
+| Demonstrate cross-case learning | `submission/demo_smoke.py --learning` creates distinct invoices, an attributed synthetic source error, an unrelated control, replay, and immutable snapshot checks | Live HTTP + PostgreSQL + local object storage run passed: 98 → 96.36 for the affected issuer; control 98 → 98; original reports unchanged; replay REJECT; ledger valid. [Recorded output](../submission/learning-demo-result.json) |
+| Repair provider demonstration | Synthetic claims explicitly verified, deterministic preflight before network, auto/default Groq routing, actual usage/fallback metadata | Four focused tests passed with simulated provider transport. No-key CLI correctly returns configuration_required after successful preflight. Live provider remains unverified because no API key is available |
+| Clarify confidence | Scores and thresholds use /100 across overview, queue, recent decisions, graph, timeline, and passport; Bayesian issuer estimates and recorded-outcome diagnostics explicitly labeled | Frontend typecheck/build and browser review passed; graph/dashboard tests passed. Twenty outcomes are a display threshold, not calibration evidence |
+| Repair judge walkthrough | Admin role, English-only scenario, cross-case learning and control, honest provider fallback and synthetic-outcome descriptions | Browser source-review/approval/history/ledger path and full synthetic API smoke passed. Five-minute runbook prepared; final participant video is not recorded |
+| Improve OCR on independent English documents | Deferred as planned; existing evaluation tooling retained | Not completed; historical weak OCR result still disclosed |
+| Establish reviewer benefit | Deferred as planned | No permissioned user pilot or measured time saving; no impact metrics invented |
+
+The recorded learning run uses the native FastAPI/Vite development servers, PostgreSQL 16, local object storage, embeddings disabled (lexical retrieval), and the deterministic provider. It is one synthetic host observation and does not validate Docker networking, hosted inference, OCR quality, or production latency. No database migration or new API endpoint was needed. The event payload adds `reliability_sources` for newly credited evidence; legacy events still use their original evidence list.
+
+## Four local review features
+
+| Feature | Implementation | Verification |
+| --- | --- | --- |
+| Actionable review checklist | Shows simultaneous blockers and opens claim, missing-field, policy/audit, attachment, or reanalysis actions. Reflects current claim reviews while marking saved findings stale until analysis | Pure tests cover simultaneous blockers, rejected optional claims, and reanalysis; browser followed checklist → source verification → new approval |
+| Saved-decision comparison | Reads two saved same-case reports, including claim values/statuses and document/policy/score differences; missing legacy snapshots are explicitly disclosed; older decisions can be loaded | Pure tests cover changed inputs, legacy reports, cross-case rejection, and unchanged originals; browser showed 77/100 → 98/100 alongside saved claim review changes |
+| Local evidence search | Existing retrieval route accepts `mode=lexical`; UI displays real matching chunks and opens original text/images or rendered PDF pages | PostgreSQL test asserts no embedding calls, real chunk/page IDs, empty results, invalid inputs and tenant isolation; browser searched and opened original text plus a rendered second PDF page |
+| Exact duplicate intake warning | Hash preflight, accessible-case navigation, required reason to re-upload; server-side hash/recheck and transaction lock; reason and actor recorded in ledger | PostgreSQL tests cover submitter/tenant privacy, deliberate continuation, a concurrent-upload recheck, validation, and cleanup; browser exercised existing-case navigation, confirmation and new-case intake |
+
+The browser run also confirmed that a newly attached document marks the old report stale. Mobile/tablet verification at 320, 390, and 768 CSS pixels found no page overflow; a 520-pixel comparison table stayed inside a 328-pixel scrolling panel. An identical file can be selected again after attachment. Vite root cleanup avoids duplicate React roots during development updates; a fresh browser run had no console errors. Switching from admin to submitter cleared prior review state. In-flight responses from an older session are discarded. Production Docker execution remains unverified without a running Docker daemon.

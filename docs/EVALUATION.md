@@ -37,7 +37,7 @@ For measured hosted-provider runs, supply one JSONL row per call to `--provider-
 {"provider_requested":"groq","provider_used":"groq","fallback_reason":null,"latency_ms":834,"cost_usd":0.0,"success":true,"token_usage":{"input_tokens":210,"output_tokens":44,"total_tokens":254}}
 ```
 
-The report groups calls by requested provider and calculates call count, success/fallback rates, p50/p95 latency, reported tokens, and supplied cost. `evaluations/provider_smoke.py` emits a `provider_run_measurement` record with actual usage returned by the provider when available. Missing usage remains unknown; it is never estimated. Keep one record per call. The offline deterministic benchmark does not call a hosted model and does not estimate model cost or quality.
+The report groups calls by requested provider and calculates call count, success/fallback rates, p50/p95 latency, reported tokens, and supplied cost. `evaluations/provider_smoke.py` emits a `provider_run_measurement` record with actual usage returned by the provider when available. The smoke check first verifies that its explicitly attested synthetic claims pass the actual deterministic auditor and gate. It supports auto-routing and the default Groq model; no credentials means configuration is required, and a timeout/fallback is a failed provider check even when the deterministic gate remains safe. Missing usage remains unknown; it is never estimated. Keep one record per call. The offline deterministic benchmark does not call a hosted model and does not estimate model cost or quality.
 
 ## Evidence retrieval quality
 
@@ -51,7 +51,7 @@ Run `python evaluations/run.py --retrieval-annotations datasets/retrieval_annota
 
 ## Confidence diagnostics
 
-The workspace compares the heuristic score with reviewer-verified outcomes. Brier score and expected calibration error are shown only after 20 matched outcomes; below that, the API returns `insufficient_data` and leaves both values null. The score is still explicitly a heuristic, not a probability. These workspace diagnostics are descriptive and do not replace a held-out calibration benchmark.
+The workspace compares the heuristic score with reviewer-verified outcomes. Brier score and expected calibration error are shown only after 20 recorded outcomes linked to decisions (whether the prediction matched or not); below that, the API returns `insufficient_data` and leaves both values null. The score is still explicitly a heuristic, not a probability. These workspace diagnostics can include synthetic exercises and are descriptive. Reaching 20 records does not establish calibration or replace a held-out calibration benchmark.
 
 ## Thresholds
 
@@ -112,3 +112,7 @@ The checked-in 30-invoice set is synthetic text. Its extraction result does not 
 Run each file through the actual upload and analysis API. Compare extracted fields with the answer sheet, count false approvals and manual reviews, and report OCR failures separately. Add human-reviewed retrieval and answer-grounding annotations using the formats above. Keep the synthetic benchmark and this independent result separate in the submission; leave real-document metrics unmeasured until the labeled documents exist.
 
 For a local demonstration measurement, run `python submission/demo_smoke.py` after rebuilding the containers and retain its printed timing, date, and environment details. That is one end-to-end synthetic run, not a latency benchmark.
+
+## Cross-case learning exercise
+
+Run `python submission/demo_smoke.py --learning` with the application running. It uses unique synthetic invoice IDs, two new registered issuers, identical claim-verification requirements, a deliberately injected outcome and cited source attribution, and an unrelated issuer control. The report includes exact saved case/decision IDs and score inputs. It fails if later same-issuer confidence does not decrease, the control score inputs change, the original snapshots change, the attribution history is missing, the prohibited-category replay does not reject, or the ledger fails verification. This measures behavior under a synthetic exercise, not learning quality on real outcomes.

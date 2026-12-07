@@ -1,0 +1,186 @@
+{
+  "status": "passed",
+  "recorded_at_utc": "2026-12-07T15:44:59.286207+00:00",
+  "synthetic_fixture": "invoice-valid.txt",
+  "case_id": "781fda26-e4ef-493e-b898-2c9971f72ee5",
+  "decision_id": "18ec2749-c8fe-42c9-aba7-3a0624d2d72c",
+  "decision": "APPROVE",
+  "initial_decision": "MANUAL_REVIEW",
+  "initial_trust_score": 77.0,
+  "trust_score": 98.0,
+  "reviewed_claims": 3,
+  "score_components": {
+    "completeness": 1.0,
+    "consistency": 1.0,
+    "source_reliability": 0.9,
+    "verification": 1.0,
+    "audit_agreement": 1.0
+  },
+  "reasons": [
+    "Required evidence, policy checks, and independent audit passed."
+  ],
+  "missing_evidence": [],
+  "contradictions": 0,
+  "policy_statuses": {
+    "core-evidence": "PASS",
+    "manager-approval": "NOT_APPLICABLE",
+    "prohibited-category": "NOT_APPLICABLE",
+    "unpaid-reimbursement": "NOT_APPLICABLE"
+  },
+  "audit_verdict": "AGREE",
+  "parsed_claims": 5,
+  "graph_nodes": 36,
+  "graph_edges": 65,
+  "timeline_events": 38,
+  "export_returned_report": true,
+  "ledger_valid": true,
+  "learning": {
+    "scope": "Synthetic outcome and source attribution; demonstrates mechanics, not real-world learning effectiveness.",
+    "baseline": {
+      "case_id": "781fda26-e4ef-493e-b898-2c9971f72ee5",
+      "decision_id": "18ec2749-c8fe-42c9-aba7-3a0624d2d72c",
+      "decision": "APPROVE",
+      "trust_score": 98.0,
+      "score_breakdown": {
+        "score": 98.0,
+        "components": {
+          "completeness": 1.0,
+          "consistency": 1.0,
+          "source_reliability": 0.9,
+          "verification": 1.0,
+          "audit_agreement": 1.0
+        },
+        "weights": {
+          "completeness": 0.3,
+          "consistency": 0.25,
+          "source_reliability": 0.2,
+          "verification": 0.15,
+          "audit_agreement": 0.1
+        },
+        "source_reliability_inputs": {
+          "source:1503a875-aaed-4e5f-b2ec-0e57cfd69f7d": 0.9
+        },
+        "approve_threshold": 80.0,
+        "version": "trust-score-v2",
+        "interpretation": "heuristic, not calibrated probability"
+      }
+    },
+    "after_attribution": {
+      "case_id": "b43a894f-ff4f-465e-be0b-f0f6ad4543f6",
+      "decision_id": "71e0d64e-1aca-422e-83ac-241161a50bdd",
+      "decision": "APPROVE",
+      "trust_score": 96.36,
+      "score_breakdown": {
+        "score": 96.36,
+        "components": {
+          "completeness": 1.0,
+          "consistency": 1.0,
+          "source_reliability": 0.8181818181818182,
+          "verification": 1.0,
+          "audit_agreement": 1.0
+        },
+        "weights": {
+          "completeness": 0.3,
+          "consistency": 0.25,
+          "source_reliability": 0.2,
+          "verification": 0.15,
+          "audit_agreement": 0.1
+        },
+        "source_reliability_inputs": {
+          "source:1503a875-aaed-4e5f-b2ec-0e57cfd69f7d": 0.8181818181818182
+        },
+        "approve_threshold": 80.0,
+        "version": "trust-score-v2",
+        "interpretation": "heuristic, not calibrated probability"
+      }
+    },
+    "control_before": {
+      "case_id": "21432794-d39e-4132-bce0-8de2c68cd3c2",
+      "decision_id": "05cd91b4-3235-4522-81c5-5c804421f239",
+      "decision": "APPROVE",
+      "trust_score": 98.0,
+      "score_breakdown": {
+        "score": 98.0,
+        "components": {
+          "completeness": 1.0,
+          "consistency": 1.0,
+          "source_reliability": 0.9,
+          "verification": 1.0,
+          "audit_agreement": 1.0
+        },
+        "weights": {
+          "completeness": 0.3,
+          "consistency": 0.25,
+          "source_reliability": 0.2,
+          "verification": 0.15,
+          "audit_agreement": 0.1
+        },
+        "source_reliability_inputs": {
+          "source:b158beb8-20fc-4959-b6dd-0c78471ddf79": 0.9
+        },
+        "approve_threshold": 80.0,
+        "version": "trust-score-v2",
+        "interpretation": "heuristic, not calibrated probability"
+      }
+    },
+    "control_after": {
+      "case_id": "21432794-d39e-4132-bce0-8de2c68cd3c2",
+      "decision_id": "8f83f843-f855-47f1-80d8-2daddedca688",
+      "decision": "APPROVE",
+      "trust_score": 98.0,
+      "score_breakdown": {
+        "score": 98.0,
+        "components": {
+          "completeness": 1.0,
+          "consistency": 1.0,
+          "source_reliability": 0.9,
+          "verification": 1.0,
+          "audit_agreement": 1.0
+        },
+        "weights": {
+          "completeness": 0.3,
+          "consistency": 0.25,
+          "source_reliability": 0.2,
+          "verification": 0.15,
+          "audit_agreement": 0.1
+        },
+        "source_reliability_inputs": {
+          "source:b158beb8-20fc-4959-b6dd-0c78471ddf79": 0.9
+        },
+        "approve_threshold": 80.0,
+        "version": "trust-score-v2",
+        "interpretation": "heuristic, not calibrated probability"
+      }
+    },
+    "score_delta": -1.64,
+    "issuer_history": {
+      "source_id": "1503a875-aaed-4e5f-b2ec-0e57cfd69f7d",
+      "reference": "synthetic-553969576f3b4a4b82f0e43bb927dd3b",
+      "display_name": "Synthetic Learning issuer",
+      "reliability": 0.8182,
+      "observed_successes": 0,
+      "observed_failures": 1,
+      "observed_outcomes": 1,
+      "prior": {
+        "alpha": 9,
+        "beta": 1
+      },
+      "last_update_reason": "Verified source failure attributed in decision 18ec2749-c8fe-42c9-aba7-3a0624d2d72c",
+      "updated_at": "2026-12-07T21:14:59.124844+05:30",
+      "history": [
+        {
+          "event_type": "ERROR_ATTRIBUTED",
+          "occurred_at": "2026-12-07T21:14:59.125681+05:30",
+          "decision_id": "18ec2749-c8fe-42c9-aba7-3a0624d2d72c",
+          "direction": "decrease",
+          "reason": "Verified source failure attribution"
+        }
+      ]
+    },
+    "original_snapshot_preserved": true,
+    "replay_decision_id": "3f8a5c7c-b8c7-430d-86af-06c3789591e3",
+    "replay_decision": "REJECT"
+  },
+  "end_to_end_ms": 357.1,
+  "measurement_scope": "Authenticated synthetic API exercise with real persisted records. Includes intake, claim review, reanalysis, graph, timeline, export, and ledger verification; --learning adds cross-case attribution and a control. Includes host/database/cache effects; not a production benchmark."
+}

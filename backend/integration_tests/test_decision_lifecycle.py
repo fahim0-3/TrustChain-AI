@@ -2,6 +2,8 @@
 import unittest
 import uuid
 import fitz
+import hashlib
+import json
 from contextlib import contextmanager
 from unittest.mock import patch, MagicMock
 
@@ -109,6 +111,88 @@ class DecisionLifecycleTests(unittest.TestCase):
         self.assertNotIn(first.json()["id"],
                          [item["case_id"] for item in self.request("GET", "/cases")["items"]])
 
+    def test_duplicate_preflight_and_upload_are_scoped_to_actor(self):
+        organization = uuid.uuid4().hex
+        content = f"Vendor: Duplicate supplier\nInvoice ID: {uuid.uuid4().hex}\nTotal: INR 10.00".encode()
+        digest = hashlib.sha256(content).hexdigest()
+        headers = {name: {"Authorization": f"Bearer {issue_session(name, role, org)}"}
+                   for name, role, org in (("owner", "submitter", organization),
+                                           ("other", "submitter", organization),
+                                           ("reviewer", "reviewer", organization),
+                                           ("outsider", "admin", uuid.uuid4().hex))}
+        created = self.client.post("/api/v1/cases", headers=headers["owner"], json={"title": "Private duplicate case"}).json()
+        uploaded = self.client.post(f"/api/v1/cases/{created['id']}/documents", headers=headers["owner"],
+                                    files={"file": ("invoice.txt", content, "text/plain")})
+        self.assertEqual(uploaded.status_code, 200, uploaded.text)
+        document_id = uploaded.json()["document"]["id"]
+        for actor, count in (("owner", 1), ("reviewer", 1), ("other", 0), ("outsider", 0)):
+            result = self.client.post("/api/v1/documents/duplicates", headers=headers[actor],
+                                      json={"hashes": [digest.upper()]})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(len(result.json()["matches"]), count)
+        with patch("app.main.extract_pages") as parser:
+            blocked = self.client.post(f"/api/v1/cases/{created['id']}/documents", headers=headers["owner"],
+                                        files={"file": ("renamed.txt", content, "text/plain")},
+                                        data={"duplicate_reason": "   "})
+        self.assertEqual(blocked.status_code, 409, blocked.text)
+        parser.assert_not_called()
+        self.assertEqual(blocked.json()["detail"]["matches"][0]["document_id"], document_id)
+        allowed = self.client.post(f"/api/v1/cases/{created['id']}/documents", headers=headers["owner"],
+                                   files={"file": ("renamed.txt", content, "text/plain")},
+                                   data={"duplicate_reason": "Copy intentionally supplied for a source comparison"})
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+        from app.main import SessionLocal
+        from app.models import LedgerEvent
+        from sqlalchemy import select
+        with SessionLocal() as db:
+            event = db.scalar(select(LedgerEvent).where(LedgerEvent.entity_id == allowed.json()["document"]["id"]))
+            payload = json.loads(event.payload_canonical_json)["payload"]
+            self.assertEqual(payload["duplicate_document_ids"], [document_id])
+            self.assertEqual(payload["uploaded_by"], "owner")
+            self.assertIn("intentionally", payload["duplicate_reason"])
+        # A submitter must not infer another owner's uploads from a blind 409.
+        other_case = self.client.post("/api/v1/cases", headers=headers["other"], json={"title": "Other owner"}).json()
+        private_copy = self.client.post(f"/api/v1/cases/{other_case['id']}/documents", headers=headers["other"],
+                                        files={"file": ("private-copy.txt", content, "text/plain")})
+        self.assertEqual(private_copy.status_code, 200, private_copy.text)
+        self.assertTrue(self.request("GET", "/ledger/verify")["valid"])
+
+    def test_duplicate_validation_and_concurrent_upload_recheck(self):
+        for hashes in ([], ["bad"], ["0" * 64] * 21):
+            invalid = self.client.post("/api/v1/documents/duplicates", headers=self.headers, json={"hashes": hashes})
+            self.assertEqual(invalid.status_code, 422)
+        unauthorized = self.client.post("/api/v1/documents/duplicates", json={"hashes": ["0" * 64]})
+        self.assertEqual(unauthorized.status_code, 401)
+        case = self.request("POST", "/cases", json={"title": "Concurrent duplicate"})
+        match = {"document_id": "winning-upload", "case_id": case["id"]}
+        with patch("app.main.repositories.duplicate_documents", side_effect=[[], [match]]), \
+             patch("app.main.get_storage") as storage:
+            raced = self.client.post(f"/api/v1/cases/{case['id']}/documents", headers=self.headers,
+                                     files={"file": ("invoice.txt", b"Vendor: Race test", "text/plain")})
+        self.assertEqual(raced.status_code, 409, raced.text)
+        storage.return_value.put.assert_called_once()
+        storage.return_value.delete.assert_called_once()
+        self.assertEqual(self.request("GET", f"/cases/{case['id']}/evidence")["documents"], [])
+
+    def test_keyword_search_uses_real_chunks_without_embedding_calls(self):
+        case_id, document_id, _ = self.invoice(self.source())
+        with patch("app.main.embed_texts", side_effect=AssertionError("Keyword search must not call a model")) as model:
+            result = self.request("GET", f"/cases/{case_id}/retrieve?mode=lexical&q=Lifecycle")
+            self.assertEqual(result["mode"], "lexical")
+            self.assertTrue(result["results"])
+            self.assertTrue(all(hit["document_id"] == document_id for hit in result["results"]))
+            self.assertIn("Lifecycle", result["results"][0]["text"])
+            self.assertEqual(result["results"][0]["page_number"], 1)
+            empty = self.request("GET", f"/cases/{case_id}/retrieve?mode=lexical&q=nothingmatchesxyz")
+            self.assertEqual(empty["results"], [])
+            model.assert_not_called()
+        for query in ("mode=unknown&q=test", "mode=lexical&q=%20%20", "mode=lexical&q=test&limit=26"):
+            invalid = self.client.get(f"/api/v1/cases/{case_id}/retrieve?{query}", headers=self.headers)
+            self.assertEqual(invalid.status_code, 422)
+        outsider = {"Authorization": f"Bearer {issue_session('outsider', 'reviewer', uuid.uuid4().hex)}"}
+        self.assertEqual(self.client.get(f"/api/v1/cases/{case_id}/retrieve?mode=lexical&q=Lifecycle",
+                                          headers=outsider).status_code, 404)
+
     def test_decision_list_and_public_api_catalog(self):
         users = (
             ("decisions-a1", "submitter", "decisions-org-a"),
@@ -194,6 +278,9 @@ class DecisionLifecycleTests(unittest.TestCase):
             "category": "SOURCE", "contributors": [evidence], "confidence": 0.95,
             "rationale": "Verified issuer error", "evidence": [evidence]})
         self.assertTrue(attributed["reliability_updated"])
+        history = self.request("GET", f"/sources/{issuer}/reliability")["history"]
+        self.assertEqual([(event["decision_id"], event["direction"]) for event in history],
+                         [(first["decision_id"], "decrease")])
         repeated = self.request("POST", f"/cases/{first['case_id']}/analyze")
         self.request("POST", f"/decisions/{repeated['decision_id']}/feedback", json={
             "verified_decision": "REJECT", "note": "Same issuer error", "evidence": [evidence]})
@@ -214,6 +301,43 @@ class DecisionLifecycleTests(unittest.TestCase):
         timeline = self.request("GET", f"/cases/{later['case_id']}/timeline")
         self.assertTrue(timeline["events"])
         self.assertTrue(self.request("GET", "/ledger/verify")["valid"])
+
+    def test_success_history_credits_only_new_sources_and_reads_legacy_events(self):
+        from app.main import SessionLocal
+        from app.models import LedgerEvent
+        from sqlalchemy import select
+        import json
+
+        first_source, second_source = self.source(), self.source()
+        case_id, first_evidence, report = self.invoice(first_source)
+        self.request("POST", f"/decisions/{report['decision_id']}/feedback", json={
+            "verified_decision": report["decision"], "evidence": [first_evidence]})
+        self.request("POST", f"/cases/{case_id}/structured-evidence", json={
+            "facts": {"payment_status": "paid"}, "source_id": second_source})
+        evidence = self.request("GET", f"/cases/{case_id}/evidence")["claims"]
+        second_evidence = next(claim["evidence_id"] for claim in evidence
+                               if claim["field_name"] == "payment_status")
+        later = self.request("POST", f"/cases/{case_id}/analyze")
+        self.request("POST", f"/decisions/{later['decision_id']}/feedback", json={
+            "verified_decision": later["decision"], "evidence": [first_evidence, second_evidence]})
+        first_history = self.request("GET", f"/sources/{first_source}/reliability")
+        second_history = self.request("GET", f"/sources/{second_source}/reliability")
+        self.assertEqual(first_history["observed_successes"], 1)
+        self.assertEqual([item["decision_id"] for item in first_history["history"]], [report["decision_id"]])
+        self.assertEqual([item["decision_id"] for item in second_history["history"]], [later["decision_id"]])
+        self.assertTrue(self.request("GET", "/ledger/verify")["valid"])
+
+        # Simulate the pre-envelope format only after current-chain verification;
+        # all these test rows roll back. Legacy events lack reliability_sources.
+        with SessionLocal() as db:
+            row = db.scalars(select(LedgerEvent).where(LedgerEvent.event_type == "OUTCOME_VERIFIED")
+                              .order_by(LedgerEvent.sequence_no.desc())).first()
+            payload = json.loads(row.payload_canonical_json)["payload"]
+            payload.pop("reliability_sources")
+            payload["evidence"] = [second_evidence]
+            row.payload_canonical_json = json.dumps(payload)
+        legacy = self.request("GET", f"/sources/{second_source}/reliability")
+        self.assertEqual(legacy["history"], second_history["history"])
 
     def test_missing_conflicting_and_prohibited_evidence_take_expected_paths(self):
         cases = [({"amount": "1000"}, "MANUAL_REVIEW"),

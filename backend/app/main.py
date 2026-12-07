@@ -262,7 +262,7 @@ async def security_middleware(request, call_next):
                         or path.startswith("/api/v1/sources") or path == "/api/v1/dashboard/metrics"
                         or path == "/api/v1/auth/me"))
                     submitter_write = (request.method == "POST" and (
-                        path == "/api/v1/cases"
+                        path in {"/api/v1/cases", "/api/v1/documents/duplicates"}
                         or re.fullmatch(r"/api/v1/cases/[^/]+/(documents|structured-evidence|analyze)", path)))
                     submitter_denied = role == "submitter" and not (submitter_read or submitter_write)
                     if (submitter_denied or (reviewer_only and role not in {"reviewer", "admin"})
@@ -518,8 +518,30 @@ def create_case(data: CaseCreate, request: Request):
         repositories.save_case(db, case); ledger_add("CASE_CREATED", cid, {"case_id": cid, "claim_type": data.claim_type}, db)
     return case
 
+class DuplicateCheck(BaseModel):
+    hashes: list[str] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def validate_hashes(self):
+        if any(not re.fullmatch(r"[a-fA-F0-9]{64}", value) for value in self.hashes):
+            raise ValueError("Each document hash must be a SHA-256 hex digest")
+        self.hashes = list(dict.fromkeys(value.lower() for value in self.hashes))
+        return self
+
+
+@app.post("/api/v1/documents/duplicates")
+def check_duplicate_documents(body: DuplicateCheck, request: Request):
+    actor = request.state.actor
+    with SessionLocal() as db:
+        matches = repositories.duplicate_documents(db, body.hashes, actor["organization_id"],
+                    actor["user_id"] if actor["role"] == "submitter" else None)
+    return {"matches": matches, "limit": 50}
+
+
 @app.post("/api/v1/cases/{case_id}/documents")
-async def upload_document(case_id: str, file: UploadFile = File(...), source_id: str | None = Form(None)):
+async def upload_document(case_id: str, request: Request, file: UploadFile = File(...),
+                          source_id: str | None = Form(None),
+                          duplicate_reason: str = Form("", max_length=1000)):
     with SessionLocal() as db: case = repositories.load_case(db, case_id)
     if case is None: raise HTTPException(404, "Case not found")
     with SessionLocal() as db:
@@ -535,11 +557,20 @@ async def upload_document(case_id: str, file: UploadFile = File(...), source_id:
     if file.content_type == "application/pdf" and not data.startswith(b"%PDF-"): raise HTTPException(415, "Invalid PDF signature")
     if file.content_type == "image/png" and not data.startswith(b"\x89PNG\r\n\x1a\n"): raise HTTPException(415, "Invalid PNG signature")
     if file.content_type == "image/jpeg" and not data.startswith(b"\xff\xd8\xff"): raise HTTPException(415, "Invalid JPEG signature")
+    digest = hashlib.sha256(data).hexdigest()
+    duplicate_reason = duplicate_reason.strip()
+    actor = request.state.actor
+    owner = actor["user_id"] if actor["role"] == "submitter" else None
+    with SessionLocal() as db:
+        matches = repositories.duplicate_documents(db, [digest], actor["organization_id"], owner)
+    if matches and not duplicate_reason:
+        raise HTTPException(409, {"message": "This exact document already exists. Open its case or give a reason to upload it again.",
+                                  "matches": matches})
     try:
         pages, status = await run_in_threadpool(extract_pages, data, file.content_type)
     except DocumentParsingError as error:
         raise HTTPException(422, str(error)) from error
-    did = str(uuid.uuid4()); name = Path(file.filename or "upload").name; digest = hashlib.sha256(data).hexdigest()
+    did = str(uuid.uuid4()); name = Path(file.filename or "upload").name
     doc = {"id": did, "filename": name, "mime_type": file.content_type, "sha256": digest, "size": len(data), "page_count": len(pages), "extraction_status": status, "storage_key": f"{did}.bin"}
     claims = [claim for page, text in pages for claim in extract(text, did, name, page)]
     chunks = chunk_pages(pages)
@@ -548,10 +579,21 @@ async def upload_document(case_id: str, file: UploadFile = File(...), source_id:
     storage.put(doc["storage_key"], data, file.content_type)
     try:
         with SessionLocal() as db:
+            if db.get_bind().dialect.name == "postgresql":
+                db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                           {"key": f"document:{actor['organization_id']}:{digest}"})
+            # Recheck under the write lock in case another upload won the race.
+            matches = repositories.duplicate_documents(db, [digest], actor["organization_id"], owner)
+            if matches and not duplicate_reason:
+                raise HTTPException(409, {"message": "This exact document was just uploaded. Give a reason to upload it again.",
+                                          "matches": matches})
             repositories.bind_evidence_source(db, did, source_id, tenant_context.get())
             repositories.save_document(db, case_id, doc); repositories.save_chunks(db, did, chunks, embeddings); repositories.save_claims(db, case_id, claims)
             repositories.sync_evidence_relations(db, case_id)
-            ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name, "source_id": source_id}, db)
+            ledger_add("DOCUMENT_UPLOADED", did, {"case_id": case_id, "sha256": digest, "filename": name,
+                       "source_id": source_id, "duplicate_reason": duplicate_reason or None,
+                       "duplicate_document_ids": [match["document_id"] for match in matches],
+                       "uploaded_by": actor["user_id"]}, db)
     except Exception:
         try:
             storage.delete(doc["storage_key"])
@@ -934,12 +976,14 @@ def add_missing_claim(case_id: str, body: MissingClaimRequest, request: Request)
                 "correction_note": note, "verification_status": "unverified"}
 
 @app.get("/api/v1/cases/{case_id}/retrieve")
-def retrieve(case_id: str, q: str, request: Request, limit: int = 8):
+def retrieve(case_id: str, q: str, request: Request, limit: int = 8,
+             mode: Literal["auto", "lexical"] = "auto"):
+    q = q.strip()
     if not 1 <= len(q) <= 500 or not 1 <= limit <= 25: raise HTTPException(422, "Invalid query or limit")
     with SessionLocal() as db:
         if not repositories.case_exists(db, case_id): raise HTTPException(404, "Case not found")
         lexical = repositories.lexical_retrieve(db, case_id, q, limit)
-        vector = embed_texts([q])
+        vector = embed_texts([q]) if mode == "auto" else None
         semantic = repositories.semantic_retrieve(db, case_id, vector[0], limit) if vector else []
         actor = request.state.actor
         owner_user_id = actor["user_id"] if actor["role"] == "submitter" else None
@@ -1053,7 +1097,7 @@ def case_timeline(case_id: str):
                       f"{check['policy']}: {check['status']}", check.get("explanation"), decision_row.id)
         add_event(f"decision-{decision_row.id}", decision_row.created_at.isoformat(), "decision",
                   f"Decision recorded: {decision_row.decision}",
-                  f"Trust score {decision_row.trust_score:g}%", decision_row.id)
+                  f"Trust score {decision_row.trust_score:g} / 100", decision_row.id)
     for outcome in outcomes:
         add_event(f"outcome-{outcome.id}", outcome.received_at.isoformat(), "outcome",
                   f"Outcome verified: {outcome.verified_decision}", outcome.verification_note, outcome.id)
@@ -1135,7 +1179,7 @@ def decision_passport(decision_id: str):
     audit = report.get("audit", {})
     score = report.get("score_breakdown", {})
     provider = report.get("versions", {})
-    score_rows = "".join("<li>{}: {}%</li>".format(esc(key.replace("_", " ")),
+    score_rows = "".join("<li>{}: {} / 100</li>".format(esc(key.replace("_", " ")),
                        esc(str(round(float(value) * 100))))
                        for key, value in score.get("components", {}).items())
     findings = "".join("<li>{}</li>".format(esc(str(item))) for item in audit.get("findings", []))
@@ -1185,6 +1229,7 @@ def submit_feedback(decision_id: str, body: FeedbackRequest, request: Request):
         repositories.save_outcome(db, outcome)
         matches = body.verified_decision == row.decision
         reliability_updated = False
+        new_evidence = []
         if matches and body.evidence:
             previous_outcomes = db.scalars(select(OutcomeRow).join(
                 DecisionRow, DecisionRow.id == OutcomeRow.decision_id).where(
@@ -1194,7 +1239,6 @@ def submit_feedback(decision_id: str, body: FeedbackRequest, request: Request):
                                 for evidence_id in previous.evidence_json}
             source_keys = repositories.evidence_source_keys(db, already_credited | set(body.evidence))
             credited_sources = {source_keys[evidence_id] for evidence_id in already_credited}
-            new_evidence = []
             for evidence_id in body.evidence:
                 source_key = source_keys[evidence_id]
                 if source_key not in credited_sources:
@@ -1211,6 +1255,7 @@ def submit_feedback(decision_id: str, body: FeedbackRequest, request: Request):
             "matches_prediction": matches,
             "evidence": body.evidence,
             "reliability_updated": reliability_updated,
+            "reliability_sources": new_evidence,
         }, db)
     return {"outcome_id": outcome_id, "decision_id": decision_id,
             "verified_decision": body.verified_decision, "predicted_decision": row.decision,

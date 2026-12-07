@@ -53,6 +53,8 @@ class CaseGraphProjectionTests(unittest.TestCase):
         )
 
         node_ids = {node["id"] for node in graph["nodes"]}
+        self.assertEqual(next(node["label"] for node in graph["nodes"] if node["id"] == "decision-2"),
+                         "APPROVE · 91 / 100")
         edges = {(edge["source"], edge["target"], edge["type"]) for edge in graph["edges"]}
         self.assertEqual(len(node_ids), len(graph["nodes"]))
         self.assertTrue(all(edge["source"] in node_ids and edge["target"] in node_ids for edge in graph["edges"]))

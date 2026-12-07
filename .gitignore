@@ -5,3 +5,4 @@ __pycache__/
 backend/.data/
 frontend/node_modules/
 frontend/dist/
+frontend/.test-build/

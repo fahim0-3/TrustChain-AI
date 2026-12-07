@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "tsc src/reviewTools.ts --outDir .test-build --target ES2022 --module ES2022 --skipLibCheck && node --test tests/reviewTools.test.mjs",
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "typecheck": "tsc --noEmit"

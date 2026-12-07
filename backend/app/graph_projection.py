@@ -91,7 +91,7 @@ def build_case_graph(case: dict[str, Any], chunks: list[dict[str, Any]],
         report = item.get("report_json", {})
         decision_id = item["id"]
         decisions_by_id[decision_id] = item
-        add_node(decision_id, "Decision", f"{item['decision']} · {item.get('trust_score', 0):g}%",
+        add_node(decision_id, "Decision", f"{item['decision']} · {item.get('trust_score', 0):g} / 100",
                  decision=item["decision"], trust_score=item.get("trust_score"),
                  status=item["decision"],
                  proposed_decision=report.get("proposed_decision"),

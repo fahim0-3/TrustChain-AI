@@ -5,6 +5,8 @@ import { ReactFlow, Background, Controls, type Node, type Edge } from '@xyflow/r
 import '@xyflow/react/dist/style.css';
 import './style.css';
 import './theme.css';
+import {ReviewChecklist, DecisionComparison, EvidenceSearch} from './ReviewPanels';
+import {claimsDiffer, type ReviewReport, type ReviewTask} from './reviewTools';
 
 const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const API = `${API_ORIGIN}/api/v1`;
@@ -51,6 +53,7 @@ async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
   const token = sessionStorage.getItem(sessionKey);
   if (token) headers.set('Authorization', `Bearer ${token}`);
   const response = await fetch(input, {...init, headers});
+  if(token && token!==sessionStorage.getItem(sessionKey))throw new Error('The workspace session changed. Please retry.');
   if (response.status === 401 && token) {
     sessionStorage.removeItem(sessionKey);
     window.dispatchEvent(new Event('trustchain:session-expired'));
@@ -58,7 +61,7 @@ async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) {
   return response;
 }
 type DocumentEvidence = { evidence_id: string; filename: string; extraction_status: string; sha256?: string };
-type Report = {
+type Report = ReviewReport & {
   decision_id: string;
   decision: 'APPROVE' | 'REJECT' | 'MANUAL_REVIEW';
   trust_score: number;
@@ -91,6 +94,7 @@ type ReviewDraft = {status:ReviewStatus;assigned_to:string;note:string};
 type ReviewQueueItem = DecisionSummary & {review_status:ReviewStatus;assigned_to:string|null;review_note:string;review_updated_at:string;priority_score:number;priority:'HIGH'|'MEDIUM'|'LOW';risk_reasons:string[];missing_evidence:string[];unresolved_contradictions:number;audit_verdict:string;contradictions:{type:string;severity:string;status:string;rationale:string}[]};
 type ReviewQueueData = {items:ReviewQueueItem[];total:number;status_counts:Record<ReviewStatus,number>};
 type Metrics = { total_decisions: number; ledger: {valid: boolean; checked_events: number; first_invalid?: number | null}; decision_counts:Record<string,number>; trust_score_distribution:Record<string,number>; policy_violations:number; feedback:{verified_outcomes:number;matched_predictions:number;accuracy_percent:number|null}; confidence_diagnostics:{status:string;sample_count:number;minimum_sample_count:number;bins:{range:string;count:number;mean_score:number|null;observed_accuracy:number|null}[];brier_score:number|null;expected_calibration_error:number|null;interpretation:string}; recent_decisions:DecisionSummary[] };
+type DuplicateMatch = {sha256:string;document_id:string;filename:string;case_id:string;case_title:string};
 type TimelineEvent = {id:string;occurred_at:string;kind:string;label:string;details:string|null;entity_id:string|null};
 const demoScenarios = [
   {id:'valid',label:'Clean approval',file:'invoice-valid.txt',title:'Demo · Clean invoice',description:'Complete synthetic invoice; every step still uses the live API.'},
@@ -101,6 +105,7 @@ const demoScenarios = [
 
 function App() {
   const uploadInput = React.useRef<HTMLInputElement>(null);
+  const intakeRef=React.useRef<{key:string;id:string;uploaded:Set<number>;structuredAdded:boolean}|null>(null);
   const [session, setSession] = React.useState(sessionStorage.getItem(sessionKey) || '');
   const [username, setUsername] = React.useState('workspace');
   const [password, setPassword] = React.useState('');
@@ -141,6 +146,11 @@ function App() {
   const [verificationChanged, setVerificationChanged] = React.useState(false);
   const [verificationNotes, setVerificationNotes] = React.useState<Record<string,string>>({});
   const [correctionValues, setCorrectionValues] = React.useState<Record<string,string>>({});
+  const [requestedMissingField, setRequestedMissingField] = React.useState('');
+  const [caseFile, setCaseFile] = React.useState<File|null>(null);
+  const [duplicateWarnings, setDuplicateWarnings] = React.useState<{filename:string;matches:DuplicateMatch[];local:boolean}[]>([]);
+  const [duplicateReason, setDuplicateReason] = React.useState('');
+  const [duplicateTarget, setDuplicateTarget] = React.useState<'new'|'current'>('new');
   const [missingValue, setMissingValue] = React.useState('');
   const [missingNote, setMissingNote] = React.useState('');
   const [verifiedDecision, setVerifiedDecision] = React.useState<Report['decision']>('APPROVE');
@@ -216,8 +226,16 @@ function App() {
       .map(item => [item.source_id, item])));
   }
   React.useEffect(() => { void refreshStatus(); }, []);
+  function clearWorkspaceDrafts(){
+    intakeRef.current=null;setFiles([]);setCaseFile(null);setDuplicateWarnings([]);setDuplicateReason('');
+    setSourceDocuments([]);setPreviewDocumentId('');setRequestedMissingField('');setMetrics(null);
+    setCaseHistory([]);setCaseHistoryTotal(0);setSources([]);setSourceReliability({});setNotice('');
+    setTitle('');setPaymentVendor('');setPaymentInvoiceId('');setPaymentAmount('');setPaymentStatus('');
+    setDocumentSource('');setPaymentSource('');setSourceReference('');setSourceName('');
+  }
   React.useEffect(() => {
     const onExpired = () => {
+      clearWorkspaceDrafts();
       setSession('');
       setCurrentUser(null);
       setActiveView('overview');
@@ -420,8 +438,9 @@ function App() {
 
   function signOut() {
     sessionStorage.removeItem(sessionKey);
+    clearWorkspaceDrafts();
     setSession('');
-    setCurrentUser(null);
+    setCurrentUser(null);intakeRef.current=null;
     setActiveView('overview');
     setCaseId(''); setGraph(null); setTimeline([]); setReviewQueue([]); setLedgerEvents([]);
     setSources([]); setSourceReliability({});
@@ -456,14 +475,86 @@ function App() {
     }
   }
 
-  async function create() {
+  async function scanDuplicates(candidates: File[]) {
+    if(candidates.length>20)throw new Error('Select at most 20 documents per upload.');
+    const hashes: string[]=[];
+    for(const file of candidates){
+      if(file.size>100*1024*1024)throw new Error('A selected file exceeds the maximum 100 MB upload limit.');
+      hashes.push(Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer()))).map(byte=>byte.toString(16).padStart(2,'0')).join(''));
+    }
+    if(!hashes.length)return [];
+    const response=await apiFetch(`${API}/documents/duplicates`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hashes})});
+    const data=await response.json();
+    if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'Duplicate checking failed. Please retry.');
+    const matches:DuplicateMatch[]=data.matches;
+    return candidates.map((file,index)=>({filename:file.name,matches:matches.filter(match=>match.sha256===hashes[index]),local:hashes.indexOf(hashes[index])!==index}))
+      .filter(item=>item.matches.length||item.local);
+  }
+
+  async function openDuplicate(match:DuplicateMatch){
     setBusy(true);
-    setNotice('');
+    try{
+      const response=await apiFetch(`${API}/decisions?case_id=${encodeURIComponent(match.case_id)}&limit=1`);
+      const data=await response.json();
+      if(!response.ok)throw new Error('The existing case could not be opened.');
+      if(data.items.length){setDuplicateWarnings([]);setActiveView('overview');await openDecision(data.items[0]);}
+      else{setNotice('The existing case has no saved decision yet. Find it in Case history and choose Analyze case.');setActiveView('history');await loadCaseHistory();}
+    }catch(error){setNotice(error instanceof Error?error.message:'Could not open existing case.');}
+    finally{setBusy(false);}
+  }
+
+  function goToReviewTask(task:ReviewTask){
+    if(task.id==='reanalyze' && currentUser?.role!=='submitter'){void reanalyzeReviewedCase();return;}
+    if(task.field)setRequestedMissingField(task.field);
+    if(task.claim?.document_id){setPreviewDocumentId(task.claim.document_id);setPreviewPage(task.claim.page||1);}
+    const target=currentUser?.role==='submitter' && task.target!=='case-evidence'?'case-evidence':task.target;
+    requestAnimationFrame(()=>{
+      const element=document.getElementById(target) || document.getElementById('source-review') || document.getElementById('case-evidence');
+      if(element instanceof HTMLDetailsElement)element.open=true;
+      element?.scrollIntoView({behavior:'smooth',block:'center'});
+      element?.querySelector<HTMLElement>('summary,input,button,select')?.focus({preventScroll:true});
+    });
+  }
+
+  async function attachCaseEvidence(allowDuplicate=false){
+    if(!caseFile || !caseId)return;
+    setBusy(true);setNotice('');
+    try{
+      const warnings=await scanDuplicates([caseFile]);
+      if(warnings.length && (!allowDuplicate||!duplicateReason.trim())){setDuplicateWarnings(warnings);setDuplicateTarget('current');return;}
+      const form=new FormData();form.append('file',caseFile);
+      if(documentSource)form.append('source_id',documentSource);
+      if(allowDuplicate)form.append('duplicate_reason',duplicateReason.trim());
+      const response=await apiFetch(`${API}/cases/${caseId}/documents`,{method:'POST',body:form});
+      const data=await response.json();
+      if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:data.detail?.message||'Could not attach evidence.');
+      const evidenceResponse=await apiFetch(`${API}/cases/${caseId}/evidence`);
+      if(!evidenceResponse.ok)throw new Error('Evidence was saved, but refreshing failed. Reopen the case to continue.');
+      const evidence=await evidenceResponse.json();setClaims(evidence.claims);setSourceDocuments(evidence.documents);
+      setPreviewDocumentId(data.document.id);setPreviewPage(1);setVerificationChanged(true);setCaseFile(null);setDuplicateWarnings([]);setDuplicateReason('');
+      setNotice('Evidence attached to this case. Verify its claims and create a new decision to apply it.');
+    }catch(error){setNotice(error instanceof Error?error.message:'Could not attach evidence.');}
+    finally{setBusy(false);}
+  }
+
+  async function create(allowDuplicate=false) {
+    const key=JSON.stringify({title,documentSource,paymentSource,paymentVendor,paymentInvoiceId,paymentAmount,paymentCurrency,paymentStatus,user:currentUser?.username,organization:currentUser?.organization_id,files:files.map(file=>[file.name,file.size,file.lastModified])});
+    if(intakeRef.current?.key!==key)intakeRef.current=null;
+    let intake=intakeRef.current;
+    setBusy(true);setNotice('');
+    try{
+      setProgressStage('Checking for duplicate documents…');
+      const warnings=await scanDuplicates(files.filter((_,index)=>!intake?.uploaded.has(index)));
+      if(warnings.length && (!allowDuplicate||!duplicateReason.trim())){setDuplicateWarnings(warnings);setDuplicateTarget('new');setBusy(false);return;}
+    }catch(error){setNotice(error instanceof Error?error.message:'Could not check documents.');setBusy(false);setProgressStage('');return;}
+    finally{setProgressStage('');}
+    // Preflight returns before creating a case, so a warning never leaves an empty case.
     setReport(null);
     setReplayResult(null);
     setVerificationChanged(false);
     setGraph(null);
     setClaims([]);
+    setSourceDocuments([]);setPreviewDocumentId('');setCaseFile(null);
     setCaseId('');
     setSelectedEvidence('');
     setGraphNodeFilter('all');
@@ -473,29 +564,31 @@ function App() {
     setAttributionRationale('');
     setAttributionContributor('');
     try {
-      setProgressStage('Creating case…');
-      const created = await apiFetch(`${API}/cases`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: title || 'Expense review' }),
-      });
-      if (!created.ok) {
-        const error = await created.json().catch(() => ({}));
-        throw new Error(error.detail || 'Could not create case');
+      let currentCase:{id:string};
+      if(intake)currentCase={id:intake.id};
+      else{
+        setProgressStage('Creating case…');
+        const created=await apiFetch(`${API}/cases`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:title||'Expense review'})});
+        if(!created.ok){const error=await created.json().catch(()=>({}));throw new Error(error.detail||'Could not create case');}
+        currentCase=await created.json();
+        intake={key,id:currentCase.id,uploaded:new Set(),structuredAdded:false};intakeRef.current=intake;
       }
-      const currentCase = await created.json();
       setCaseId(currentCase.id);
       const unsupportedLanguageFiles: string[] = [];
       for (const [index, file] of files.entries()) {
+        if(intake.uploaded.has(index))continue;
         setProgressStage(`Uploading document ${index + 1} of ${files.length}…`);
         const form = new FormData();
         form.append('file', file);
         if (documentSource) form.append('source_id', documentSource);
+        if (allowDuplicate) form.append('duplicate_reason', duplicateReason.trim());
         const uploaded = await apiFetch(`${API}/cases/${currentCase.id}/documents`, { method: 'POST', body: form });
         if (!uploaded.ok) {
           const error = await uploaded.json();
-          throw new Error(error.detail || 'Document upload failed');
+          throw new Error(typeof error.detail==='string'?error.detail:error.detail?.message||'Document upload failed');
         }
         const uploadData = await uploaded.json();
+        intake.uploaded.add(index);
         if (uploadData.document?.extraction_status === 'unsupported_language') {
           unsupportedLanguageFiles.push(file.name);
         }
@@ -505,7 +598,7 @@ function App() {
       if (paymentInvoiceId.trim()) facts.invoice_id = paymentInvoiceId.trim();
       if (paymentAmount.trim()) facts.payment_amount = paymentAmount.trim();
       if (paymentStatus) facts.payment_status = paymentStatus;
-      if (Object.keys(facts).length) {
+      if (Object.keys(facts).length && !intake.structuredAdded) {
         setProgressStage('Adding structured payment evidence…');
         const structured = await apiFetch(`${API}/cases/${currentCase.id}/structured-evidence`, {
           method: 'POST', headers: {'Content-Type':'application/json'},
@@ -515,6 +608,7 @@ function App() {
           const error = await structured.json();
           throw new Error(error.detail || 'Could not add structured payment evidence');
         }
+        intake.structuredAdded=true;
       }
       setProgressStage('Analyzing evidence and policy…');
       const analyzed = await apiFetch(`${API}/cases/${currentCase.id}/analyze`, { method: 'POST' });
@@ -547,7 +641,8 @@ function App() {
       }
       await refreshGraph(currentCase.id);
       await refreshTimeline(currentCase.id);
-      setFiles([]);
+      intakeRef.current=null;
+      setFiles([]);setDuplicateWarnings([]);setDuplicateReason('');
       if (uploadInput.current) uploadInput.current.value = '';
       setPaymentVendor('');
       setPaymentInvoiceId('');
@@ -566,13 +661,10 @@ function App() {
     }
   }
 
-  function reportDiffersFromClaims(candidate: Claim[], currentReport: Report | null = report) {
+  function reportDiffersFromClaims(candidate: Claim[], currentReport: Report | null = report, documents: UploadedDocument[] = sourceDocuments) {
     const snapshotClaims = currentReport?.input_snapshot?.payload?.case?.claims;
-    if (!snapshotClaims?.length) return false;
-    const snapshotStatuses = new Map(snapshotClaims.map(claim => [claim.claim_id, claim]));
-    return candidate.some(claim => snapshotStatuses.has(claim.claim_id)
-      && (snapshotStatuses.get(claim.claim_id)?.verification_status !== claim.verification_status
-        || snapshotStatuses.get(claim.claim_id)?.value !== claim.value));
+    return claimsDiffer(snapshotClaims,candidate) || Boolean(currentReport?.documents && (
+      currentReport.documents.length!==documents.length || documents.some(document=>!currentReport.documents?.some(saved=>saved.evidence_id===document.id))));
   }
 
   async function updateClaimVerification(claim: Claim, status: Claim['verification_status']) {
@@ -645,7 +737,7 @@ function App() {
   }
 
   async function reanalyzeReviewedCase() {
-    if (!caseId || !verificationChanged) return;
+    if (!caseId) return;
     setBusy(true);
     setProgressStage('Creating a new decision from reviewed evidence…');
     try {
@@ -798,7 +890,7 @@ function App() {
       setSourceDocuments(evidenceData.documents || []);
       setPreviewDocumentId(evidenceData.documents?.[0]?.id || '');
       setPreviewPage(1);
-      setVerificationChanged(reportDiffersFromClaims(evidenceData.claims, data));
+      setVerificationChanged(reportDiffersFromClaims(evidenceData.claims, data, evidenceData.documents || []));
       setAttributionContributor(evidenceData.claims[0]?.evidence_id || '');
       setReplayClaimId(evidenceData.claims[0]?.claim_id || '');
       if (feedbackResponse.ok) {
@@ -865,7 +957,8 @@ function App() {
   const visibleReviewQueue = reviewQueue.filter(item => reviewFilter === 'ALL' || item.review_status === reviewFilter);
   const replayField = claims.find(claim => claim.claim_id === replayClaimId)?.field_name;
   const previewDocument = sourceDocuments.find(document => document.id === previewDocumentId);
-  const nextMissingField = report?.missing_evidence.find(field => !claims.some(claim => claim.field_name === field));
+  const missingFields=report?.missing_evidence.filter(field=>!claims.some(claim=>claim.field_name===field)) || [];
+  const nextMissingField=missingFields.includes(requestedMissingField)?requestedMissingField:missingFields[0];
   function nextReviewAction(item: ReviewQueueItem) {
     if (item.missing_evidence.length) return `Request or attach: ${item.missing_evidence.join(', ')}.`;
     if (item.unresolved_contradictions) return 'Compare the conflicting source records and document which value is supported.';
@@ -901,7 +994,7 @@ function App() {
           const draft = reviewDrafts[item.case_id] || {status:item.review_status,assigned_to:item.assigned_to || '',note:item.review_note || ''};
           return <article className={`review-queue-card priority-${item.priority.toLowerCase()}`} key={item.case_id}>
             <div className="review-card-heading"><div><span className={`priority-badge priority-${item.priority.toLowerCase()}`}>{item.priority} PRIORITY · {item.priority_score}</span><span className={`review-status-badge status-${item.review_status.toLowerCase()}`}>{item.review_status.replace('_',' ')}</span></div><button type="button" className="secondary-button" disabled={busy} onClick={() => void openDecision(item)}>Open case</button></div>
-            <div className="review-case-title"><h2>{item.case_title}</h2><span className={`decision ${item.decision}`}>{item.decision.replace('_',' ')}</span><span className="review-score">Trust {item.trust_score}%</span></div>
+            <div className="review-case-title"><h2>{item.case_title}</h2><span className={`decision ${item.decision}`}>{item.decision.replace('_',' ')}</span><span className="review-score">Trust {item.trust_score} / 100</span></div>
             <small>Decision recorded {new Date(item.created_at).toLocaleString()}</small>
             <div className="review-risk-block"><strong>Why it is ranked here</strong><ul>{item.risk_reasons.map((reason,reasonIndex)=><li key={`${item.case_id}-${reasonIndex}`}>{reason}</li>)}</ul><div className="review-risk-facts"><span>Missing evidence: {item.missing_evidence.length}</span><span>Unresolved conflicts: {item.unresolved_contradictions}</span><span>Audit: {item.audit_verdict.replace('_',' ')}</span></div><p className="next-action"><strong>Suggested next step</strong>{nextReviewAction(item)}</p></div>
             <form className="review-update-form" onSubmit={event => void saveReview(event,item)}>
@@ -916,7 +1009,7 @@ function App() {
       </article> : activeView === 'overview' ? <>
       <div className="metrics">
         <article><small>TOTAL DECISIONS</small><strong>{metrics?.total_decisions ?? '—'}</strong><span>Stored in this workspace</span></article>
-        <article><small>TRUST SCORE</small><strong>{report ? `${report.trust_score}%` : '—'}</strong><span>Heuristic, not probability</span></article>
+        <article><small>TRUST SCORE</small><strong>{report ? `${report.trust_score} / 100` : '—'}</strong><span>Heuristic, not probability</span></article>
         <article><small>LEDGER INTEGRITY</small><strong className="green">{metrics ? (metrics.ledger.valid ? 'Verified' : 'Invalid') : 'Unavailable'}</strong><span>{metrics?.ledger.checked_events ?? 0} events checked</span></article>
       </div>
       {metrics && <>
@@ -926,17 +1019,21 @@ function App() {
           <article className="panel"><small>CONTROL SIGNALS</small><h2>Review quality</h2><div className="signal-number">{metrics.policy_violations}</div><span>Configured policy violations</span><div className="signal-number">{metrics.feedback.accuracy_percent === null ? '—' : `${metrics.feedback.accuracy_percent}%`}</div><span>Verified outcome match · {metrics.feedback.verified_outcomes} outcomes</span></article>
         </div>
         <div className="dashboard-insights signal-panels">
-          <article className="panel calibration-panel"><small>CONFIDENCE DIAGNOSTIC</small><h2>Score vs verified outcomes</h2><p className="hint">{metrics.confidence_diagnostics.sample_count} verified outcomes · {metrics.confidence_diagnostics.interpretation}</p><div className="calibration-bins">{metrics.confidence_diagnostics.bins.map(bin => <div className="calibration-bin" key={bin.range}><span>{bin.range}</span><strong>{bin.observed_accuracy === null ? '—' : `${Math.round(bin.observed_accuracy * 100)}%`}</strong><small>observed · n={bin.count}</small><i style={{width:`${bin.observed_accuracy === null ? 0 : Math.max(3,bin.observed_accuracy*100)}%`}}/></div>)}</div>{metrics.confidence_diagnostics.status === 'measured' ? <p className="calibration-score">Brier {metrics.confidence_diagnostics.brier_score} · ECE {metrics.confidence_diagnostics.expected_calibration_error}</p> : <p className="hint">Need {Math.max(0,metrics.confidence_diagnostics.minimum_sample_count-metrics.confidence_diagnostics.sample_count)} more verified outcomes before summary metrics are shown.</p>}</article>
-          <article className="panel source-history-panel"><small>ISSUER HISTORY</small><h2>Reliability signals</h2>{sources.length ? <div className="source-history-list">{sources.map(source => {const detail=sourceReliability[source.id];return <div key={source.id}><strong>{source.display_name}</strong><span>{detail ? `${Math.round(detail.reliability*100)}% · ${detail.observed_outcomes} verified outcomes` : 'Loading reliability…'}</span>{detail?.observed_outcomes ? <small>Latest: {detail.last_update_reason}</small> : <small>{source.reference} · initial prior only, no observed outcomes</small>}{detail?.history?.length ? <ul>{detail.history.map((item,index)=><li key={`${item.event_type}-${item.occurred_at}-${index}`}><time>{new Date(item.occurred_at).toLocaleDateString()}</time> · {item.direction==='increase'?'Reliability increased':'Reliability decreased'} · decision {item.decision_id.slice(0,8)}</li>)}</ul> : null}</div>;})}</div> : <p className="hint">Register an issuer and record verified outcomes to build a source history. The initial prior is not observed evidence.</p>}</article>
+          <article className="panel calibration-panel"><small>CONFIDENCE DIAGNOSTIC</small><h2>Score vs verified outcomes</h2><p className="hint">{metrics.confidence_diagnostics.sample_count} verified outcomes · {metrics.confidence_diagnostics.interpretation}</p><div className="calibration-bins">{metrics.confidence_diagnostics.bins.map(bin => <div className="calibration-bin" key={bin.range}><span>{bin.range}</span><strong>{bin.observed_accuracy === null ? '—' : `${Math.round(bin.observed_accuracy * 100)}%`}</strong><small>observed · n={bin.count}</small><i style={{width:`${bin.observed_accuracy === null ? 0 : Math.max(3,bin.observed_accuracy*100)}%`}}/></div>)}</div>{metrics.confidence_diagnostics.status === 'measured' ? <p className="calibration-score">Brier {metrics.confidence_diagnostics.brier_score} · ECE {metrics.confidence_diagnostics.expected_calibration_error}</p> : <p className="hint">Need {Math.max(0,metrics.confidence_diagnostics.minimum_sample_count-metrics.confidence_diagnostics.sample_count)} more recorded outcomes to show summary diagnostics. This threshold does not validate calibration.</p>}</article>
+          <article className="panel source-history-panel"><small>ISSUER HISTORY</small><h2>Reliability signals</h2>{sources.length ? <div className="source-history-list">{sources.map(source => {const detail=sourceReliability[source.id];return <div key={source.id}><strong>{source.display_name}</strong><span>{detail ? `Bayesian estimate ${Math.round(detail.reliability*100)}% · ${detail.observed_outcomes} observed outcomes` : 'Loading reliability…'}</span>{detail?.observed_outcomes ? <small>Latest: {detail.last_update_reason}</small> : <small>{source.reference} · initial prior only, no observed outcomes</small>}{detail?.history?.length ? <ul>{detail.history.map((item,index)=><li key={`${item.event_type}-${item.occurred_at}-${index}`}><time>{new Date(item.occurred_at).toLocaleDateString()}</time> · {item.direction==='increase'?'Reliability increased':'Reliability decreased'} · decision {item.decision_id.slice(0,8)}</li>)}</ul> : null}</div>;})}</div> : <p className="hint">Register an issuer and record verified outcomes to build a source history. The initial prior is not observed evidence.</p>}</article>
         </div>
-        <article className="panel recent-decisions"><div className="panelhead"><div><small>WORKSPACE HISTORY</small><h2>Recent decisions</h2></div></div>{metrics.recent_decisions.length ? <div className="recent-list">{metrics.recent_decisions.map(item => <button className="recent-item" key={item.decision_id} type="button" disabled={busy} onClick={() => void openDecision(item)}><span><strong>{item.case_title}</strong><small>{new Date(item.created_at).toLocaleString()}</small></span><span className={`decision ${item.decision}`}>{item.decision.replace('_',' ')}</span><span>{item.trust_score}%</span></button>)}</div> : <p className="muted">No decisions have been recorded yet.</p>}</article>
+        <article className="panel recent-decisions"><div className="panelhead"><div><small>WORKSPACE HISTORY</small><h2>Recent decisions</h2></div></div>{metrics.recent_decisions.length ? <div className="recent-list">{metrics.recent_decisions.map(item => <button className="recent-item" key={item.decision_id} type="button" disabled={busy} onClick={() => void openDecision(item)}><span><strong>{item.case_title}</strong><small>{new Date(item.created_at).toLocaleString()}</small></span><span className={`decision ${item.decision}`}>{item.decision.replace('_',' ')}</span><span>{item.trust_score} / 100</span></button>)}</div> : <p className="muted">No decisions have been recorded yet.</p>}</article>
       </>}
+      {duplicateWarnings.length>0 && <article className="panel review-tools duplicate-warning" role="alert"><h2>These documents may already be in your workspace</h2><p>Exact file matches are repeated evidence, not proof of fraud. Open the saved case or explain why another copy is needed.</p>
+        {duplicateWarnings.map((warning,index)=><section key={`${warning.filename}-${index}`}><strong>{warning.filename}</strong>{warning.local && <p>The same bytes are also selected earlier in this batch.</p>}{warning.matches.map(match=><p key={match.document_id}>{match.case_title} · {match.filename} <button type="button" disabled={busy} onClick={()=>void openDuplicate(match)}>Open existing case</button></p>)}</section>)}
+        <label>Reason for uploading another copy<textarea maxLength={1000} value={duplicateReason} onChange={event=>setDuplicateReason(event.target.value)}/></label><button disabled={busy||!duplicateReason.trim()} onClick={()=>void (duplicateTarget==='new'?create(true):attachCaseEvidence(true))}>Continue with reason</button><button className="secondary-button" disabled={busy} onClick={()=>{setDuplicateWarnings([]);setDuplicateReason('');}}>Cancel duplicate upload</button>
+      </article>}
       <div className="grid">
         <article className="panel" id="new-decision">
           <div className="panelhead"><div><small>START A REVIEW</small><h2>New decision</h2></div></div>
           <div className="scenario-lab"><strong>Guided scenario lab</strong><p className="hint">Synthetic fixtures run through the same upload, analysis, audit, and ledger workflow as a real case.</p><div>{demoScenarios.map(scenario=><button type="button" key={scenario.id} className={demoScenario===scenario.id?'selected':''} disabled={busy} onClick={()=>void loadSampleInvoice(scenario.id)}>{scenario.label}</button>)}</div>{demoScenario && <small>{demoScenarios.find(scenario=>scenario.id===demoScenario)?.description}</small>}</div>
           <label>Case name<input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. March travel reimbursement"/></label>
-          <label>Evidence documents<input ref={uploadInput} type="file" multiple accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={e => setFiles(Array.from(e.target.files || []))}/></label>
+          <label>Evidence documents<input ref={uploadInput} type="file" multiple accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" disabled={busy} onChange={e => {setFiles(Array.from(e.target.files || []));setDuplicateWarnings([]);setDuplicateReason('');}}/></label>
           <label>Document issuer<select value={documentSource} onChange={e => setDocumentSource(e.target.value)}><option value="">Unregistered · this upload only</option>{sources.map(source => <option key={source.id} value={source.id}>{source.display_name} · {source.reference}</option>)}</select></label>
           <p className="hint">Select an issuer you have verified. Its outcome history informs future reviews. This selection applies to all documents in this upload.</p>
           {currentUser?.role === 'admin' && <details className="structured-entry"><summary>Register an issuer</summary><label>Source reference<input value={sourceReference} onChange={e => setSourceReference(e.target.value)} placeholder="e.g. supplier-account-104" maxLength={160}/></label><label>Display name<input value={sourceName} onChange={e => setSourceName(e.target.value)} placeholder="e.g. Acme Services" maxLength={160}/></label><button type="button" disabled={busy || !sourceReference.trim() || !sourceName.trim()} onClick={registerSource}>Register issuer</button></details>}
@@ -944,11 +1041,11 @@ function App() {
           {files.length > 0 && <p className="hint">{files.length} document{files.length === 1 ? '' : 's'} selected: {files.map(selected => selected.name).join(', ')}</p>}
           <details className="structured-entry"><summary>Add structured payment record <span>(optional)</span></summary><div className="structured-grid"><label>Vendor<input value={paymentVendor} onChange={e => setPaymentVendor(e.target.value)} placeholder="e.g. Acme Services"/></label><label>Invoice ID<input value={paymentInvoiceId} onChange={e => setPaymentInvoiceId(e.target.value)} placeholder="e.g. INV-1042"/></label><label>Payment amount<input inputMode="decimal" value={paymentAmount} onChange={e => setPaymentAmount(e.target.value)} placeholder="e.g. 1250.00"/></label><label>Currency<select value={paymentCurrency} onChange={e => setPaymentCurrency(e.target.value)}><option value="INR">INR · Indian rupee</option><option value="USD">USD · US dollar</option><option value="EUR">EUR · Euro</option><option value="GBP">GBP · Pound sterling</option></select></label><label>Payment status<select value={paymentStatus} onChange={e => setPaymentStatus(e.target.value)}><option value="">Not provided</option><option value="paid">Paid</option><option value="pending">Pending</option><option value="unpaid">Unpaid</option></select></label></div></details>
           <p className="hint">English invoices are supported. Other detected languages are sent to manual review without extracting claims. English extraction can still miss details, so check the source before deciding.</p>
-          <button disabled={busy} onClick={create}>{busy ? 'Processing…' : 'Create case & analyze'}</button>
+          <button disabled={busy} onClick={()=>void create()}>{busy ? 'Processing…' : 'Create case & analyze'}</button>
           {progressStage && <p className="progress-status" role="status"><span className="progress-spinner"/>{progressStage}</p>}
           {notice && <p className="notice">{notice}</p>}
         </article>
-        <article className="panel result">
+        <article className="panel result" id="decision-findings">
           <div className="panelhead"><div><small>LATEST RESULT</small><h2>{report ? 'Decision report' : 'Awaiting a case'}</h2></div><ShieldCheck/></div>
           {report ? <>
             <div className={`decision ${report.decision}`}>{report.decision.replace('_', ' ')}</div>
@@ -959,7 +1056,8 @@ function App() {
               <strong>Suggested next step</strong><p>{reportNextStep}</p>
             </section>
             <p className="hint">Proposal: <strong>{report.proposed_decision.replaceAll('_',' ')}</strong> · Independent check: <strong>{report.audit.verdict === 'AGREE' ? 'Agreed' : report.audit.verdict === 'DISAGREE' ? 'Disagreed' : 'Could not confirm'}</strong></p>
-            <div className="score-breakdown"><strong>How the review score was calculated</strong>{Object.entries(report.score_breakdown.components).map(([name, value]) => <div key={name}><span>{{completeness:'Required information',consistency:'Evidence consistency',source_reliability:'Source track record',verification:'Source verification',audit_agreement:'Independent check'}[name] || name.replaceAll('_',' ')}</span><span>{Math.round(Number(value) * 100)}%</span></div>)}<small>Approval threshold: {report.score_breakdown.approve_threshold}% · This score is a heuristic review aid, not a probability.</small></div>
+            <details id="policy-findings" className="recorded-findings"><summary>Policy and audit findings</summary><ul>{report.policy_checks?.map(check=><li key={check.policy}><strong>{check.policy}: {check.status}</strong><p>{check.explanation||check.action||'No explanation recorded.'}</p></li>)}</ul><ul>{report.audit.findings.map((finding,index)=><li key={index}>{finding}</li>)}</ul></details>
+            <div className="score-breakdown"><strong>How the review score was calculated</strong>{Object.entries(report.score_breakdown.components).map(([name, value]) => <div key={name}><span>{{completeness:'Required information',consistency:'Evidence consistency',source_reliability:'Source track record',verification:'Source verification',audit_agreement:'Independent check'}[name] || name.replaceAll('_',' ')}</span><span>{Math.round(Number(value) * 100)} / 100</span></div>)}<small>Approval threshold: {report.score_breakdown.approve_threshold} / 100 · This score is a heuristic review aid, not a probability.</small></div>
             <dl>
               <dt>Evidence documents</dt><dd>{report.documents?.length ?? report.evidence_used.length}</dd>
               <dt>Invoice details found</dt><dd>{report.claim_count ?? 0}</dd>
@@ -972,17 +1070,24 @@ function App() {
           </> : <p className="muted">Create a case to see its evidence based recommendation, policy checks and audit status.</p>}
         </article>
       </div>
+      {report && <ReviewChecklist report={report} claims={claims} stale={verificationChanged} busy={busy} canReview={currentUser?.role!=='submitter'} onTask={goToReviewTask}/>}
+      {report && <DecisionComparison key={report.decision_id} report={report} api={API} fetchApi={apiFetch}/>}
+      {caseId && <>
+        <article className="panel review-tools" id="case-attachment"><h2>Attach evidence to this case</h2><p className="hint">Add a readable source to the current case. A new analysis is required to use it; saved decisions stay unchanged.</p><label>Additional evidence<input type="file" disabled={busy} accept=".txt,.csv,.json,.pdf,.png,.jpg,.jpeg" onChange={event=>{setCaseFile(event.target.files?.[0]||null);event.target.value='';setDuplicateWarnings([]);setDuplicateReason('');}}/></label>{caseFile && <p>Selected: {caseFile.name}</p>}<button disabled={busy||!caseFile} onClick={()=>void attachCaseEvidence()}>Attach to current case</button>{verificationChanged && <button disabled={busy} onClick={()=>void reanalyzeReviewedCase()}>Analyze updated evidence</button>}</article>
+        <EvidenceSearch key={caseId} caseId={caseId} documents={sourceDocuments} api={API} fetchApi={apiFetch}/>
+      </>}
       {report && <article className="panel trace-panel"><div className="panelhead"><div><small>AI AND PIPELINE TRANSPARENCY</small><h2>How this decision was produced</h2></div><Activity/></div><div className="trace-summary"><div><small>PROPOSAL ROUTE</small><strong>{report.proposal?.provider_id || report.versions?.proposal_provider || 'deterministic'}</strong><span>{report.proposal?.model_id || report.versions?.proposal_model || 'No hosted model call'}</span></div><div><small>PROVIDER RESULT</small><strong>{report.proposal?.provider_fallback_reason ? 'Skipped or fell back' : report.proposal?.provider_id && report.proposal.provider_id!=='deterministic' ? 'Provider returned' : 'Deterministic path'}</strong><span>{report.proposal?.provider_fallback_reason || (report.proposal?.provider_usage?.total_tokens != null ? `${report.proposal.provider_usage.total_tokens} tokens reported by provider` : 'No provider token usage reported')}</span></div><div><small>INDEPENDENT CHECK</small><strong>{report.audit.verdict}</strong><span>Final gate: {report.decision.replaceAll('_',' ')}</span></div></div><ol className="workflow-trace">{(report.workflow_stage_timings_ms || []).map(stage=><li key={stage.stage}><span>{stage.stage.replaceAll('_',' ')}</span><strong>{stage.duration_ms} ms</strong><small>{stage.status}</small></li>)}</ol><p className="hint">Hosted inference is optional. This panel reports only metadata returned by the configured provider; missing token usage stays unreported.</p></article>}
-      {currentUser && currentUser.role !== 'submitter' && report && <article className="panel verification-panel"><div className="panelhead"><div><small>SOURCE REVIEW</small><h2>Confirm extracted facts</h2></div><ShieldCheck/></div>
+      {currentUser && currentUser.role !== 'submitter' && report && <article className="panel verification-panel" id="source-review"><div className="panelhead"><div><small>SOURCE REVIEW</small><h2>Confirm extracted facts</h2></div><ShieldCheck/></div>
         <p className="hint">Compare each extracted value with its source excerpt. Your review is added to the audit ledger. A changed review leaves the current decision untouched until you create a new one.</p>
         {verificationChanged && <div className="stale-decision" role="status"><strong>The displayed decision uses an earlier evidence review.</strong><span>Record a new decision to apply the current claim statuses. The earlier decision remains in history.</span><button type="button" disabled={busy} onClick={() => void reanalyzeReviewedCase()}>Create new decision from reviewed evidence</button></div>}
         <div className="source-review-grid"><div>{nextMissingField && sourceDocuments.length > 0 && <form className="claim-review" onSubmit={event => {event.preventDefault(); void addMissingClaim(nextMissingField);}}>
+          {missingFields.length>1 && <label>Missing detail to add<select value={nextMissingField} onChange={event=>setRequestedMissingField(event.target.value)}>{missingFields.map(field=><option key={field} value={field}>{evidenceFieldLabels[field]||field.replaceAll('_',' ')}</option>)}</select></label>}
           <strong>Add missing {evidenceFieldLabels[nextMissingField] || nextMissingField.replaceAll('_',' ')}</strong>
           <p className="hint">Check the original file on the right. Select its page and record where the value appears. This new claim needs a separate confirmation.</p>
           <label>Value<input required maxLength={512} value={missingValue} onChange={event => setMissingValue(event.target.value)} placeholder={nextMissingField === 'date' ? 'YYYY-MM-DD' : nextMissingField === 'amount' || nextMissingField === 'payment_amount' ? 'EUR 123.45' : 'Value shown in source'}/></label>
           <label>Where it appears on this page<input required maxLength={1000} value={missingNote} onChange={event => setMissingNote(event.target.value)} placeholder="Describe the exact source line or area"/></label>
           <button type="submit" disabled={busy || !previewDocumentId}>Add detail from selected document and page</button>
-        </form>}{claims.length ? <div className="claim-review-list">{claims.map(claim => <section className="claim-review" key={claim.claim_id}>
+        </form>}{claims.length ? <div className="claim-review-list">{claims.map(claim => <section className="claim-review" id={`claim-${claim.claim_id}`} key={claim.claim_id}>
           <div className="claim-review-heading"><div><strong>{claim.field_name.replaceAll('_',' ')}</strong><span>{claim.extracted_value !== null && claim.extracted_value !== undefined ? 'Reviewer corrected: ' : ''}{String(claim.value ?? '—')}</span></div><span className={`claim-status ${claim.verification_status}`}>{claim.verification_status}</span></div>
           {claim.correction_note && <p className="hint">{claim.extracted_value !== null && claim.extracted_value !== undefined ? `Originally extracted: ${String(claim.extracted_value)} · ` : 'Reviewer supplied from source · '}Source note: {claim.correction_note}. Confirm the value against the original page before approval.</p>}
           <blockquote>{claim.text_span?.trim() || 'No source excerpt was retained for this extracted fact.'}</blockquote>
@@ -1011,4 +1116,6 @@ function App() {
   </main>;
 }
 
-createRoot(document.getElementById('root')!).render(<App/>);
+const root=createRoot(document.getElementById('root')!);
+root.render(<App/>);
+if(import.meta.hot)import.meta.hot.dispose(()=>root.unmount());

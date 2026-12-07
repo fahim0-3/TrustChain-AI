@@ -47,6 +47,7 @@ class DashboardMetricsTests(unittest.TestCase):
         diagnostics = build_dashboard_metrics(reports, outcomes, {}, {"valid": True})["confidence_diagnostics"]
         self.assertEqual(diagnostics["status"], "measured")
         self.assertEqual(diagnostics["sample_count"], 20)
+        self.assertIn("does not establish calibrated probabilities", diagnostics["interpretation"])
         self.assertIsNotNone(diagnostics["brier_score"])
         self.assertAlmostEqual(diagnostics["bins"][-1]["observed_accuracy"], 0.9)
 

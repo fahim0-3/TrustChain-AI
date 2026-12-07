@@ -46,8 +46,13 @@ def source_reliability_detail(db: Session, source_id: str, organization_id: str 
     ).order_by(LedgerEvent.sequence_no.desc()).limit(200)).all()
     for event in ledger_rows:
         payload = json.loads(event.payload_canonical_json)
+        # Version 2 binds metadata around the original business payload.
+        if isinstance(payload, dict) and payload.get("_ledger_hash_version") == 2:
+            payload = payload.get("payload")
+        if not isinstance(payload, dict):
+            continue
         if event.event_type == "OUTCOME_VERIFIED" and payload.get("reliability_updated"):
-            evidence_ids = payload.get("evidence", [])
+            evidence_ids = payload.get("reliability_sources", payload.get("evidence", []))
             direction = "increase" if payload.get("matches_prediction") else None
             reason = "Verified outcome matched the recorded decision"
         elif event.event_type == "ERROR_ATTRIBUTED" and payload.get("reliability_updated"):
@@ -56,7 +61,7 @@ def source_reliability_detail(db: Session, source_id: str, organization_id: str 
             reason = "Verified source failure attribution"
         else:
             continue
-        if direction and source_id in set(evidence_source_keys(db, evidence_ids).values()):
+        if direction and f"source:{source_id}" in set(evidence_source_keys(db, evidence_ids).values()):
             updates.append({"event_type": event.event_type, "occurred_at": event.created_at.isoformat(),
                             "decision_id": payload.get("decision_id"), "direction": direction,
                             "reason": reason})
@@ -284,6 +289,17 @@ def case_exists(db: Session, case_id: str) -> bool:
 
 def save_document(db: Session, case_id: str, data: dict):
     db.add(Document(id=data["id"], case_id=case_id, filename=data["filename"], mime_type=data["mime_type"], storage_key=data["storage_key"], sha256=data["sha256"], page_count=data.get("page_count"), extraction_status=data["extraction_status"], metadata_json={"size":data["size"]})); db.flush()
+
+
+def duplicate_documents(db: Session, hashes: list[str], organization_id: str,
+                        owner_user_id: str | None = None) -> list[dict]:
+    conditions = [Document.sha256.in_(hashes), Case.organization_id == organization_id]
+    if owner_user_id is not None:
+        conditions.append(Case.created_by == owner_user_id)
+    rows = db.execute(select(Document, Case.title).join(Case, Document.case_id == Case.id)
+                      .where(*conditions).order_by(Document.created_at.desc(), Document.id).limit(50)).all()
+    return [{"sha256": document.sha256, "document_id": document.id, "filename": document.filename,
+             "case_id": document.case_id, "case_title": title} for document, title in rows]
 
 def save_claims(db: Session, case_id: str, claims: list[dict]):
     entity_types = {"vendor": "VENDOR", "invoice_id": "INVOICE"}
