@@ -21,7 +21,7 @@ Accounts-payable reviewers, finance operations, expense administrators, and inte
 React, TypeScript, Vite, FastAPI, Python, LangGraph, PostgreSQL, pgvector, SQLAlchemy, Alembic, FastEmbed (`sentence-transformers/all-MiniLM-L6-v2`), PyMuPDF, Tesseract OCR, React Flow, Docker Compose, and Nginx. Groq Chat Completions and OpenAI Responses API are optional proposal providers; provider routing automatically uses Groq or OpenAI when its key is configured, and retains the deterministic proposal path when no key is configured. The deterministic audit and final decision gate remain authoritative.
 
 **Project ID, registration ID, participant name, and submission links**  
-Participant-specific IDs and identity must come from the official registration. The public source repository is [fahim0-3/TrustChain-AI](https://github.com/fahim0-3/TrustChain-AI). Add the participant's project ID, registration ID, name, accessible presentation link, and demo video after verifying each one. Do not publish a private demo password, API key, or other secret in the submission form.
+Participant: Fahim Saiyad. Registration ID: `SNH-MPUHGJ7C`. Challenge: `SNH-AI-05`. The assigned Project ID has not been located; the organiser's email permits the registered email, `saiyadfahim43@gmail.com`, in its place. Source repository: [fahim0-3/TrustChain-AI](https://github.com/fahim0-3/TrustChain-AI). Presentation: [seven-slide PowerPoint](https://drive.google.com/file/d/1832YMBJe4Nl9pihNyp_Lc17U3vTrHZ7X/view) (anyone with the link can view); [repository copy](TrustChainAI-SNH26-Deck.pptx). Demo video: [TrustChain AI walkthrough](https://youtu.be/jY3mYtuTDac). Do not publish a private demo password, API key, or other secret in the submission form.
 
 ## Published judging criteria
 
@@ -63,9 +63,7 @@ Read [AI and data disclosure](AI_AND_DATA_DISCLOSURE.md) before submitting. It d
 
 ## Before submitting
 
-- Replace participant and project identifiers with official registration details.
-- Add the public source repository URL and a viewable Drive presentation/PDF link.
-- Record an original demo video of at most five minutes and confirm the link opens without access requests.
+- Confirm the [demo video](https://youtu.be/jY3mYtuTDac) opens without an access request, is no longer than five minutes, and is entered in the submission form.
 - Fill in the participant's truthful project-origin, individual-work, and AI-assistance disclosure.
 - If enabling Groq or OpenAI, record the exact configured provider/model and actual token usage and request latency returned by the provider. Missing token-usage fields remain unknown; do not estimate them.
 - Keep synthetic benchmark claims scoped to the checked-in fixture set. Obtain lawfully usable, human-labeled held-out invoice and outcome data before making real-world quality or impact claims.
